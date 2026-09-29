@@ -47,12 +47,63 @@
               {{ schedule.paused ? 'Resume' : 'Pause' }}
             </button>
           }
+          <button type="button" class="sp-btn-secondary" (click)="openHistory(schedule)">History</button>
           <button type="button" class="sp-btn-secondary" (click)="openEditModal(schedule)">Edit</button>
           <button type="button" class="sp-btn-danger" (click)="deleteSchedule(schedule)">Delete</button>
         </div>
       </div>
     }
   </div>
+
+  @if (historySchedule(); as hs) {
+    <div class="sp-history-overlay" (click)="closeHistory()">
+      <div class="sp-history-modal" (click)="$event.stopPropagation()">
+        <div class="sp-history-header">
+          <h3>Run history · {{ hs.presetTitle }}</h3>
+          <button type="button" class="sp-history-close" (click)="closeHistory()" aria-label="Close">
+            <span class="material-symbols-outlined">close</span>
+          </button>
+        </div>
+        <div class="sp-history-body">
+          @if (historyLoading()) {
+            <div class="sp-history-empty">Loading…</div>
+          } @else if (historyError()) {
+            <div class="sp-error-banner">{{ historyError() }}</div>
+          } @else if (historyRuns().length === 0) {
+            <div class="sp-history-empty">No runs yet.</div>
+          } @else {
+            <table class="sp-history-table">
+              <thead>
+                <tr><th>Triggered</th><th>Result</th><th>Session</th></tr>
+              </thead>
+              <tbody>
+                @for (run of historyRuns(); track $index) {
+                  <tr>
+                    <td>{{ run.runAt | date:'medium' }}</td>
+                    <td>
+                      <span class="sp-run-status" [attr.data-status]="run.sessionStatus || run.status">
+                        {{ run.sessionStatus || run.status }}
+                      </span>
+                    </td>
+                    <td class="sp-run-session">
+                      @if (run.sessionId) {
+                        <button type="button" class="sp-run-link" (click)="openRunSession(run.sessionId)">
+                          {{ run.sessionId.slice(0, 8) }}
+                          <span class="material-symbols-outlined">open_in_new</span>
+                        </button>
+                      } @else {
+                        —
+                      }
+                    </td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+          }
+        </div>
+      </div>
+    </div>
+  }
 
   @if (showModal()) {
     <app-schedule-form

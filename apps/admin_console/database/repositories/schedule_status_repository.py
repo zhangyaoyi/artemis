@@ -38,6 +38,21 @@ CREATE TABLE IF NOT EXISTS schedule_run_status (
 """
 
 
+_CREATE_HISTORY_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS schedule_run_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    run_at TEXT NOT NULL,
+    session_id TEXT,
+    status TEXT NOT NULL
+)
+"""
+
+_CREATE_HISTORY_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_schedule_run_history_job ON schedule_run_history (job_id)"
+)
+
+
 class ScheduleStatusRepository:
     """Repository for the last-run outcome of a Task Scheduler job."""
 
@@ -46,6 +61,8 @@ class ScheduleStatusRepository:
 
     def _ensure_table(self, conn: sqlite3.Connection) -> None:
         conn.execute(_CREATE_TABLE_SQL)
+        conn.execute(_CREATE_HISTORY_TABLE_SQL)
+        conn.execute(_CREATE_HISTORY_INDEX_SQL)
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with db_session(self.db_path) as conn:
@@ -74,7 +91,30 @@ class ScheduleStatusRepository:
         with db_session(self.db_path) as conn:
             self._ensure_table(conn)
             conn.execute("DELETE FROM schedule_run_status WHERE job_id = ?", (job_id,))
+            conn.execute("DELETE FROM schedule_run_history WHERE job_id = ?", (job_id,))
             conn.commit()
+
+    def add_run(self, job_id: str, run_at: str, session_id: str | None, status: str) -> None:
+        """Append one fired run to the schedule's history."""
+        with db_session(self.db_path) as conn:
+            self._ensure_table(conn)
+            conn.execute(
+                "INSERT INTO schedule_run_history (job_id, run_at, session_id, status) "
+                "VALUES (?, ?, ?, ?)",
+                (job_id, run_at, session_id, status),
+            )
+            conn.commit()
+
+    def list_runs(self, job_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        """Return the schedule's runs, newest first."""
+        with db_session(self.db_path) as conn:
+            self._ensure_table(conn)
+            rows = conn.execute(
+                "SELECT run_at, session_id, status FROM schedule_run_history "
+                "WHERE job_id = ? ORDER BY id DESC LIMIT ?",
+                (job_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
 
 schedule_status_repository = ScheduleStatusRepository()

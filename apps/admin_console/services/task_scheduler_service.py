@@ -42,6 +42,7 @@ try:
     from admin_console.database.repositories.schedule_status_repository import (
         schedule_status_repository,
     )
+    from admin_console.database.repositories.session_repository import session_repo
     from admin_console.database.repositories.task_preset_repository import (
         task_preset_repository,
     )
@@ -50,6 +51,7 @@ except ImportError:
     from apps.admin_console.database.repositories.schedule_status_repository import (
         schedule_status_repository,
     )
+    from apps.admin_console.database.repositories.session_repository import session_repo
     from apps.admin_console.database.repositories.task_preset_repository import (
         task_preset_repository,
     )
@@ -107,9 +109,9 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
     """
     preset = task_preset_repository.get(preset_id)
     if preset is None:
-        schedule_status_repository.set(
-            schedule_id, datetime.now().isoformat(), "error: preset deleted"
-        )
+        now_iso = datetime.now().isoformat()
+        schedule_status_repository.set(schedule_id, now_iso, "error: preset deleted")
+        schedule_status_repository.add_run(schedule_id, now_iso, None, "error: preset deleted")
         try:
             task_scheduler_service.scheduler.remove_job(schedule_id)
         except JobLookupError:
@@ -128,18 +130,23 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
             if isinstance(response, dict)
             else "enqueue returned no response"
         )
-        schedule_status_repository.set(
-            schedule_id, datetime.now().isoformat(), _format_schedule_error(reason)
-        )
+        now_iso = datetime.now().isoformat()
+        error_status = _format_schedule_error(reason)
+        schedule_status_repository.set(schedule_id, now_iso, error_status)
+        schedule_status_repository.add_run(schedule_id, now_iso, None, error_status)
         # The once-job cleanup below must NOT run: the error row is the only
         # trace of this failed launch and must survive.
         return
 
-    schedule_status_repository.set(schedule_id, datetime.now().isoformat(), "queued")
+    tasks = response.get("tasks") or []
+    session_id = tasks[0].get("session_id") if tasks else None
+    now_iso = datetime.now().isoformat()
+    schedule_status_repository.set(schedule_id, now_iso, "queued")
+    schedule_status_repository.add_run(schedule_id, now_iso, session_id, "queued")
     # A fired one-shot ("once") job is auto-removed by APScheduler the
     # moment it has no next fire time -- nothing can ever look up its
-    # status again (there is no run-history view), so leaving the row
-    # behind would only accumulate forever. A still-scheduled ("cron")
+    # status or history again (the schedule is gone from the list), so
+    # leaving the rows behind would only accumulate forever. A still-scheduled ("cron")
     # job is untouched by this check, since its job survives firing.
     if task_scheduler_service.scheduler.get_job(schedule_id) is None:
         schedule_status_repository.delete(schedule_id)
@@ -317,6 +324,16 @@ class TaskSchedulerService:
         # trigger; reschedule_job() recomputes it against the new one.
         self.scheduler.reschedule_job(schedule_id, trigger=trigger)
         return self._serialize_job(self.scheduler.get_job(schedule_id))
+
+    def list_runs(self, schedule_id: str) -> list[dict[str, Any]]:
+        """Run history for a schedule, each run joined with its session's live status."""
+        runs = schedule_status_repository.list_runs(schedule_id)
+        for run in runs:
+            session = (
+                session_repo.get_session_by_id(run["session_id"]) if run["session_id"] else None
+            )
+            run["session_status"] = session.get("status") if session else None
+        return runs
 
     def delete_schedule(self, schedule_id: str) -> bool:
         job = self.scheduler.get_job(schedule_id)

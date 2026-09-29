@@ -14,6 +14,8 @@
 
 """REST endpoints for Task Scheduler CRUD."""
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException
 
 try:
@@ -31,6 +33,14 @@ router = APIRouter(tags=["schedules"])
 async def list_schedules():
     """List all Task Scheduler schedules."""
     return task_scheduler_service.list_schedules()
+
+
+@router.get("/api/schedules/{schedule_id}/runs")
+async def list_schedule_runs(schedule_id: str):
+    """Run history (newest first) for a schedule."""
+    if task_scheduler_service.get_schedule(schedule_id) is None:
+        raise HTTPException(status_code=404, detail=f"Schedule '{schedule_id}' not found.")
+    return await asyncio.to_thread(task_scheduler_service.list_runs, schedule_id)
 
 
 @router.post("/api/schedules")

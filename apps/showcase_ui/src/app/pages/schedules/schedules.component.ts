@@ -16,7 +16,9 @@
 
 import { Component, ChangeDetectionStrategy, inject, signal } from '@angular/core';
 import { DatePipe } from '@angular/common';
-import { Schedule, ScheduleService, ScheduleWritePayload } from '../../core/services/schedule.service';
+import { Router } from '@angular/router';
+import { Schedule, ScheduleRun, ScheduleService, ScheduleWritePayload } from '../../core/services/schedule.service';
+import { AgentService } from '../../services/agent.service';
 import { ScheduleFormComponent } from '../../components/schedule-form/schedule-form.component';
 
 @Component({
@@ -29,11 +31,46 @@ import { ScheduleFormComponent } from '../../components/schedule-form/schedule-f
 })
 export class SchedulesComponent {
   public scheduleService = inject(ScheduleService);
+  private agentService = inject(AgentService);
+  private router = inject(Router);
 
   public showModal = signal<boolean>(false);
   public editingSchedule = signal<Schedule | null>(null);
   public modalError = signal<string | null>(null);
   public errorMessage = signal<string | null>(null);
+
+  public historySchedule = signal<Schedule | null>(null);
+  public historyRuns = signal<ScheduleRun[]>([]);
+  public historyLoading = signal<boolean>(false);
+  public historyError = signal<string | null>(null);
+
+  public openHistory(schedule: Schedule): void {
+    this.historySchedule.set(schedule);
+    this.historyRuns.set([]);
+    this.historyError.set(null);
+    this.historyLoading.set(true);
+    this.scheduleService.loadRuns(schedule.id).subscribe({
+      next: (runs) => {
+        this.historyRuns.set(runs);
+        this.historyLoading.set(false);
+      },
+      error: (err) => {
+        this.historyError.set(err?.error?.detail || 'Failed to load run history.');
+        this.historyLoading.set(false);
+      }
+    });
+  }
+
+  /** Open a past run's session in the workspace. */
+  public openRunSession(sessionId: string): void {
+    this.agentService.selectSession(sessionId, true);
+    this.closeHistory();
+    this.router.navigate(['/workspace']);
+  }
+
+  public closeHistory(): void {
+    this.historySchedule.set(null);
+  }
 
   public openAddModal(): void {
     this.editingSchedule.set(null);

@@ -38,6 +38,20 @@ export interface Schedule {
   lastStatus: string | null;
 }
 
+export interface ScheduleRun {
+  runAt: string;
+  sessionId: string | null;
+  status: string;
+  sessionStatus: string | null;
+}
+
+interface RawScheduleRun {
+  run_at: string;
+  session_id: string | null;
+  status: string;
+  session_status: string | null;
+}
+
 interface RawSchedule {
   id: string;
   preset_id: string;
@@ -88,6 +102,19 @@ export class ScheduleService {
         next: (response) => this.schedules.set(response.map(mapSchedule)),
         error: (err) => console.error('Failed to load schedules:', err)
       })
+    );
+  }
+
+  public loadRuns(id: string): Observable<ScheduleRun[]> {
+    return this.http.get<RawScheduleRun[]>(`/api/schedules/${encodeURIComponent(id)}/runs`).pipe(
+      map((runs) =>
+        runs.map((r) => ({
+          runAt: r.run_at,
+          sessionId: r.session_id,
+          status: r.status,
+          sessionStatus: r.session_status
+        }))
+      )
     );
   }
 
