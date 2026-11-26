@@ -77,11 +77,15 @@ def _handle_scheduler_event(event: Any) -> None:
     job_id = getattr(event, "job_id", None)
     if not isinstance(job_id, str) or not job_id:
         return
-    if event.code == EVENT_JOB_MISSED:
+    code = getattr(event, "code", None)
+    if code == EVENT_JOB_MISSED:
         schedule_status_repository.set(job_id, datetime.now().isoformat(), "missed")
-    elif event.code == EVENT_JOB_ERROR:
+    elif code == EVENT_JOB_ERROR:
+        exception = getattr(event, "exception", None)
+        if exception is None:
+            return
         schedule_status_repository.set(
-            job_id, datetime.now().isoformat(), _format_schedule_error(event.exception)
+            job_id, datetime.now().isoformat(), _format_schedule_error(exception)
         )
 
 

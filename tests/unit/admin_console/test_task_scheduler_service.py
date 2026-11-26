@@ -485,3 +485,19 @@ async def test_job_error_event_writes_status_via_real_scheduler_loop(tmp_path, m
         assert svc.get_schedule(created["id"]) is None, "failed once-job should be auto-removed"
     finally:
         svc.shutdown()
+
+
+def test_handle_scheduler_event_ignores_missing_exception(env):
+    """A malformed event without an `exception` attribute must not raise."""
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_ERROR, job_id="sched_malformed_1")
+    )
+
+    assert env.status_repo.get("sched_malformed_1") is None
+
+
+def test_handle_scheduler_event_ignores_missing_code(env):
+    """A malformed event without a `code` attribute must not raise."""
+    scheduler_module._handle_scheduler_event(SimpleNamespace(job_id="sched_malformed_2"))
+
+    assert env.status_repo.get("sched_malformed_2") is None
