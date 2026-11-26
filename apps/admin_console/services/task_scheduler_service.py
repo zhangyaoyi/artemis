@@ -94,6 +94,12 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
     other singletons below as module globals rather than through a service
     instance for the same reason -- so tests can `monkeypatch.setattr` them
     on this module.
+
+    Exceptions from `enqueue_tasks` are deliberately NOT caught here: they
+    propagate to APScheduler, whose `EVENT_JOB_ERROR` listener
+    (`_handle_scheduler_event`) records them as an error status row. That
+    keeps this callback free of broad exception handlers (see the quality
+    ratchet) while still leaving a truthful trace.
     """
     preset = task_preset_repository.get(preset_id)
     if preset is None:
@@ -106,7 +112,25 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
             pass
         return
 
-    await task_queue_service.enqueue_tasks([preset["goal"]], profile=preset["profile"])
+    response = await task_queue_service.enqueue_tasks(
+        [preset["goal"]], profile=preset["profile"], schedule_id=schedule_id
+    )
+    # A duplicate-submission short-circuit also reports status "queued"
+    # (with enqueued_count 0); only a genuinely different status -- e.g.
+    # "rejected" -- is a failure to launch.
+    if not isinstance(response, dict) or response.get("status") not in ("queued", "started"):
+        reason = (
+            response.get("error") or response.get("status")
+            if isinstance(response, dict)
+            else "enqueue returned no response"
+        )
+        schedule_status_repository.set(
+            schedule_id, datetime.now().isoformat(), _format_schedule_error(reason)
+        )
+        # The once-job cleanup below must NOT run: the error row is the only
+        # trace of this failed launch and must survive.
+        return
+
     schedule_status_repository.set(schedule_id, datetime.now().isoformat(), "queued")
     # A fired one-shot ("once") job is auto-removed by APScheduler the
     # moment it has no next fire time -- nothing can ever look up its

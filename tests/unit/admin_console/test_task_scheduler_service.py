@@ -40,9 +40,14 @@ def _preset_row(preset_id="preset-1", **overrides):
 class _FakeTaskQueueService:
     def __init__(self):
         self.calls = []
+        # When set, returned verbatim instead of the default success response,
+        # so tests can simulate rejection responses.
+        self.next_response = None
 
     async def enqueue_tasks(self, goals, profile="flash", **kwargs):
-        self.calls.append({"goals": goals, "profile": profile})
+        self.calls.append({"goals": goals, "profile": profile, **kwargs})
+        if self.next_response is not None:
+            return self.next_response
         return {"status": "queued"}
 
 
@@ -233,7 +238,9 @@ async def test_run_scheduled_task_enqueues_and_records_status(env):
 
     await scheduler_module.run_scheduled_task("preset-1", created["id"])
 
-    assert env.queue.calls == [{"goals": ["Do the thing"], "profile": "flash"}]
+    assert env.queue.calls == [
+        {"goals": ["Do the thing"], "profile": "flash", "schedule_id": created["id"]}
+    ]
     status = env.status_repo.get(created["id"])
     assert status["last_status"] == "queued"
     assert status["last_run_at"] is not None
@@ -279,9 +286,13 @@ async def test_job_fires_via_real_scheduler_loop(tmp_path, monkeypatch):
             if fake_queue.calls:
                 break
 
-        assert fake_queue.calls == [{"goals": ["Do the thing"], "profile": "flash"}]
+        assert fake_queue.calls == [
+            {"goals": ["Do the thing"], "profile": "flash", "schedule_id": created["id"]}
+        ]
         assert svc.get_schedule(created["id"]) is None, "fired once-job should be auto-removed"
-        assert status_repo.get(created["id"]) is None, "fired once-job's status row should be cleaned up"
+        assert status_repo.get(created["id"]) is None, (
+            "fired once-job's status row should be cleaned up"
+        )
     finally:
         svc.shutdown()
 
@@ -301,7 +312,9 @@ async def test_run_scheduled_task_cleans_up_status_for_a_removed_once_job(env):
 
     await scheduler_module.run_scheduled_task("preset-1", created["id"])
 
-    assert env.queue.calls == [{"goals": ["Do the thing"], "profile": "flash"}]
+    assert env.queue.calls == [
+        {"goals": ["Do the thing"], "profile": "flash", "schedule_id": created["id"]}
+    ]
     assert env.status_repo.get(created["id"]) is None
 
 
@@ -367,3 +380,108 @@ def test_handle_scheduler_event_ignores_other_event_codes(env):
     )
 
     assert env.status_repo.get("sched_ok_1") is None
+
+
+@pytest.mark.asyncio
+async def test_run_scheduled_task_passes_schedule_id(env):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+
+    await scheduler_module.run_scheduled_task("preset-1", created["id"])
+
+    assert env.queue.calls[0]["schedule_id"] == created["id"]
+
+
+@pytest.mark.asyncio
+async def test_run_scheduled_task_records_rejected_enqueue(env):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+    env.queue.next_response = {"status": "rejected", "error": "device not attached"}
+
+    await scheduler_module.run_scheduled_task("preset-1", created["id"])
+
+    status = env.status_repo.get(created["id"])
+    assert status["last_status"].startswith("error:")
+    assert "device not attached" in status["last_status"]
+
+
+@pytest.mark.asyncio
+async def test_run_scheduled_task_treats_duplicate_response_as_queued(env):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+    # A duplicate submission short-circuit: the task is already queued, so
+    # this response must not be mistaken for a rejection.
+    env.queue.next_response = {
+        "status": "queued",
+        "enqueued_count": 0,
+        "tasks": [],
+        "total_queued": 1,
+    }
+
+    await scheduler_module.run_scheduled_task("preset-1", created["id"])
+
+    assert env.status_repo.get(created["id"])["last_status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_run_scheduled_task_rejected_once_keeps_error_row(env):
+    run_at = (datetime.now() + timedelta(days=1)).isoformat()
+    created = env.service.create_schedule("preset-1", "once", run_at=run_at)
+    # Simulate what APScheduler's firing machinery does to a `once` job right
+    # after it runs (deterministic, unlike waiting on the real timer): the
+    # job is gone, but a rejected enqueue's error row must survive the
+    # once-job cleanup instead of vanishing silently.
+    env.service.scheduler.remove_job(created["id"])
+    env.queue.next_response = {"status": "rejected", "error": "device not attached"}
+
+    await scheduler_module.run_scheduled_task("preset-1", created["id"])
+
+    status = env.status_repo.get(created["id"])
+    assert status is not None
+    assert status["last_status"].startswith("error:")
+
+
+@pytest.mark.asyncio
+async def test_job_error_event_writes_status_via_real_scheduler_loop(tmp_path, monkeypatch):
+    """An enqueue exception surfaces as an error status row via EVENT_JOB_ERROR.
+
+    Self-contained like `test_job_fires_via_real_scheduler_loop`: start() must
+    run inside a real event loop so the job actually fires, the fake queue
+    raises, and the listener registered in start() records the failure.
+    """
+    preset_repo = TaskPresetRepository(tmp_path / "presets.db")
+    preset_repo.create(_preset_row("preset-1", title="Test Preset"))
+    status_repo = ScheduleStatusRepository(tmp_path / "status.db")
+
+    class _RaisingQueue:
+        def __init__(self):
+            self.calls = []
+
+        async def enqueue_tasks(self, goals, profile="flash", **kwargs):
+            self.calls.append({"goals": goals, "profile": profile, **kwargs})
+            raise ValueError("device pool offline")
+
+    fake_queue = _RaisingQueue()
+
+    monkeypatch.setattr(scheduler_module, "task_preset_repository", preset_repo)
+    monkeypatch.setattr(scheduler_module, "schedule_status_repository", status_repo)
+    monkeypatch.setattr(scheduler_module, "task_queue_service", fake_queue)
+
+    svc = TaskSchedulerService(db_path=tmp_path / "jobs.db")
+    monkeypatch.setattr(scheduler_module, "task_scheduler_service", svc)
+    svc.start()
+
+    try:
+        run_at = (datetime.now() + timedelta(seconds=1)).isoformat()
+        created = svc.create_schedule("preset-1", "once", run_at=run_at)
+
+        row = None
+        for _ in range(40):
+            await asyncio.sleep(0.1)
+            row = status_repo.get(created["id"])
+            if row is not None:
+                break
+
+        assert fake_queue.calls, "job should have fired and called enqueue_tasks"
+        assert row is not None, "EVENT_JOB_ERROR listener should have written a status row"
+        assert row["last_status"] == "error: device pool offline"
+        assert svc.get_schedule(created["id"]) is None, "failed once-job should be auto-removed"
+    finally:
+        svc.shutdown()
