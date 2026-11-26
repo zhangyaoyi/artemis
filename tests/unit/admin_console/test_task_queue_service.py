@@ -16,6 +16,7 @@ import asyncio
 import importlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,6 +24,7 @@ import pytest
 
 from apps.admin_console.core.state import state
 from apps.admin_console.routers.tasks import get_status
+from apps.admin_console.services import task_queue_service as queue_module
 from apps.admin_console.services.task_queue_service import TaskQueueService, task_queue_service
 from artemis.runtime.device_lock import DeviceLockOwner
 from artemis.runtime.adb_endpoint import AdbEndpoint
@@ -775,9 +777,7 @@ async def test_enqueue_tasks_propagates_schedule_id():
             return_value="mock-ticket-sched",
         ),
     ):
-        res = await task_queue_service.enqueue_tasks(
-            ["Scheduled goal"], schedule_id="sched_abc123"
-        )
+        res = await task_queue_service.enqueue_tasks(["Scheduled goal"], schedule_id="sched_abc123")
     assert res["status"] in ("started", "queued")
     assert res["tasks"][0]["schedule_id"] == "sched_abc123"
 
@@ -1128,3 +1128,102 @@ async def test_enqueue_tasks_debounces_rapid_identical_submissions():
         )
         assert len(state.queue_items) == 1
         assert res2["enqueued_count"] == 0
+
+
+def test_update_linked_schedule_status_writes_when_row_exists():
+    """A scheduled task's terminal status is written back to its schedule row."""
+    fake_repo = MagicMock()
+    fake_repo.get.return_value = {"job_id": "sched_1", "last_status": "queued"}
+
+    with patch.object(queue_module, "schedule_status_repository", fake_repo):
+        TaskQueueService._update_linked_schedule_status({"schedule_id": "sched_1"}, "completed")
+
+    fake_repo.set.assert_called_once()
+    args = fake_repo.set.call_args[0]
+    assert args[0] == "sched_1"
+    assert args[2] == "completed"
+
+
+def test_update_linked_schedule_status_skips_missing_row():
+    """A vanished status row (cleaned-up once job) must not be resurrected."""
+    fake_repo = MagicMock()
+    fake_repo.get.return_value = None
+
+    with patch.object(queue_module, "schedule_status_repository", fake_repo):
+        TaskQueueService._update_linked_schedule_status({"schedule_id": "sched_gone"}, "failed")
+
+    fake_repo.set.assert_not_called()
+
+
+def test_update_linked_schedule_status_ignores_unscheduled_items():
+    """Tasks enqueued without a schedule origin are left alone."""
+    fake_repo = MagicMock()
+
+    with patch.object(queue_module, "schedule_status_repository", fake_repo):
+        TaskQueueService._update_linked_schedule_status({"session_id": "s1"}, "completed")
+
+    fake_repo.get.assert_not_called()
+
+
+def test_update_linked_schedule_status_survives_repo_error():
+    """A repo failure must not break the worker's terminal-status flow."""
+    fake_repo = MagicMock()
+    fake_repo.get.side_effect = sqlite3.OperationalError("db locked")
+
+    with patch.object(queue_module, "schedule_status_repository", fake_repo):
+        # Must not raise.
+        TaskQueueService._update_linked_schedule_status({"schedule_id": "sched_1"}, "failed")
+
+
+@pytest.mark.asyncio
+async def test_worker_failure_writeback_to_schedule():
+    """A scheduled task whose worker exits non-zero marks its schedule failed."""
+    fake_repo = MagicMock()
+    fake_repo.get.return_value = {"job_id": "sched_lifecycle", "last_status": "queued"}
+
+    async def fake_subprocess_exec(*args, **kwargs):
+        proc = MagicMock()
+        proc.pid = 99999
+        proc.wait = AsyncMock(return_value=1)
+        proc.returncode = 1
+        return proc
+
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=fake_subprocess_exec),
+        patch("apps.admin_console.services.task_queue_service.session_repo") as mock_repo,
+        patch("apps.admin_console.services.task_queue_service.media_service"),
+        patch.object(queue_module, "schedule_status_repository", fake_repo),
+        patch(
+            "apps.admin_console.services.task_queue_service.DeviceExecutionLock.reserve",
+            return_value="mock-ticket-sched-life",
+        ),
+        patch(
+            "artemis.runtime.device_pool.device_pool.select_device_async",
+            return_value="emulator-5554",
+        ),
+    ):
+        mock_repo.get_running_session_id.return_value = None
+        mock_repo.get_video_recording_for_session.return_value = {"status": "ready"}
+        await task_queue_service.enqueue_tasks(
+            ["Scheduled failing goal"], schedule_id="sched_lifecycle"
+        )
+
+        wrote = False
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            if fake_repo.set.called:
+                wrote = True
+                break
+
+        assert wrote, "worker terminal status should have been written back"
+        args = fake_repo.set.call_args[0]
+        assert args[0] == "sched_lifecycle"
+        assert args[2] == "failed"
+
+        task = state.worker_task
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass

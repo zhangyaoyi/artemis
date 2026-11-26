@@ -18,6 +18,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import threading
 import time
@@ -26,11 +27,17 @@ import uuid
 
 try:
     from admin_console.core.state import state
+    from admin_console.database.repositories.schedule_status_repository import (
+        schedule_status_repository,
+    )
     from admin_console.database.repositories.session_repository import session_repo
     from admin_console.services import worker_process_io
     from admin_console.services.media_service import media_service
 except ImportError:
     from apps.admin_console.core.state import state
+    from apps.admin_console.database.repositories.schedule_status_repository import (
+        schedule_status_repository,
+    )
     from apps.admin_console.database.repositories.session_repository import session_repo
     from apps.admin_console.services import worker_process_io
     from apps.admin_console.services.media_service import media_service
@@ -830,6 +837,31 @@ class TaskQueueService:
         state.wake_event.set()
 
     @classmethod
+    def _update_linked_schedule_status(cls, task_item: dict[str, Any], new_status: str) -> None:
+        """Write a scheduled task's terminal status back to its schedule row.
+
+        Only touches rows that still exist: a fired one-shot ("once") job's
+        status row is cleaned up by `run_scheduled_task` right after
+        enqueueing (the schedule itself leaves the list), and resurrecting
+        it would accumulate invisible rows forever. Best-effort -- a repo
+        failure must never break the worker's terminal-status flow.
+        """
+        schedule_id = task_item.get("schedule_id")
+        if not schedule_id:
+            return
+        try:
+            if schedule_status_repository.get(schedule_id) is None:
+                return
+            schedule_status_repository.set(schedule_id, datetime.now().isoformat(), new_status)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning(
+                "Could not write terminal status '%s' back to schedule %s: %s",
+                new_status,
+                schedule_id,
+                exc,
+            )
+
+    @classmethod
     async def _execute_task_item(cls, task_item: dict[str, Any]) -> None:
         """Run one queued task to completion in its own worker subprocess."""
         sess_id = task_item.get("session_id")
@@ -875,6 +907,7 @@ class TaskQueueService:
                 new_status = await cls._persist_terminal_session_status(
                     sess_id, returncode, manual_stop
                 )
+                cls._update_linked_schedule_status(task_item, new_status)
                 await cls._recover_or_fail_recording(sess_id)
                 cls._announce_session_end(task_item, sess_id, goal, new_status, manual_stop)
 
@@ -891,6 +924,7 @@ class TaskQueueService:
                     new_status = await cls._persist_terminal_session_status(
                         sess_id, returncode=1, manual_stop=False
                     )
+                    cls._update_linked_schedule_status(task_item, new_status)
                     cls._announce_session_end(task_item, sess_id, goal or "", new_status, False)
                 except (OSError, RuntimeError, ValueError):
                     logger.exception(
