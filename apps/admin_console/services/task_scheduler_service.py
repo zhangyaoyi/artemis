@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -55,6 +56,33 @@ except ImportError:
     from apps.admin_console.services.task_queue_service import task_queue_service
 
 logger = logging.getLogger(__name__)
+
+
+def _format_schedule_error(exc: Any) -> str:
+    """Flattens an exception (or rejection reason) into a single-line status value.
+
+    Status values live in a SQLite TEXT column and are surfaced through the
+    schedules API, so embedded newlines and unbounded message lengths are
+    both unwelcome.
+    """
+    return "error: " + " ".join(str(exc).split())[:200]
+
+
+def _handle_scheduler_event(event: Any) -> None:
+    """Scheduler event listener: records missed fires and job errors as status.
+
+    Reads the module-level singletons (not bound state) so tests can
+    monkeypatch them on this module, mirroring `run_scheduled_task`.
+    """
+    job_id = getattr(event, "job_id", None)
+    if not isinstance(job_id, str) or not job_id:
+        return
+    if event.code == EVENT_JOB_MISSED:
+        schedule_status_repository.set(job_id, datetime.now().isoformat(), "missed")
+    elif event.code == EVENT_JOB_ERROR:
+        schedule_status_repository.set(
+            job_id, datetime.now().isoformat(), _format_schedule_error(event.exception)
+        )
 
 
 async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
@@ -177,6 +205,10 @@ class TaskSchedulerService:
             event_loop=event_loop,
             jobstores={"default": SQLAlchemyJobStore(url=f"sqlite:///{self.db_path}")},
         )
+        # Failure forensics: a misfire (job missed its window, e.g. the server
+        # was down) and an exception raised inside a job callback would
+        # otherwise leave no trace in the schedule's run status.
+        self.scheduler.add_listener(_handle_scheduler_event, EVENT_JOB_MISSED | EVENT_JOB_ERROR)
         self.scheduler.start()
 
     def shutdown(self) -> None:

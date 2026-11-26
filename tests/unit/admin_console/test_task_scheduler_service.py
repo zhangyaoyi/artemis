@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
+
 from apps.admin_console.database.repositories.schedule_status_repository import (
     ScheduleStatusRepository,
 )
@@ -324,3 +326,44 @@ async def test_run_scheduled_task_handles_deleted_preset(env):
     assert status["last_status"] == "error: preset deleted"
     assert env.service.get_schedule(created["id"]) is None
     assert env.queue.calls == []
+
+
+def test_handle_scheduler_event_records_missed(env):
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_MISSED, job_id="sched_missed_1")
+    )
+
+    status = env.status_repo.get("sched_missed_1")
+    assert status is not None
+    assert status["last_status"] == "missed"
+    assert status["last_run_at"] is not None
+
+
+def test_handle_scheduler_event_records_error(env):
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_ERROR, job_id="sched_err_1", exception=ValueError("boom"))
+    )
+
+    assert env.status_repo.get("sched_err_1")["last_status"] == "error: boom"
+
+
+def test_handle_scheduler_event_flattens_and_truncates(env):
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(
+            code=EVENT_JOB_ERROR,
+            job_id="sched_err_2",
+            exception=RuntimeError("line1\nline2\n" + "x" * 300),
+        )
+    )
+
+    stored = env.status_repo.get("sched_err_2")["last_status"]
+    assert "\n" not in stored
+    assert len(stored) <= 207  # "error: " prefix + at most 200 chars of message
+
+
+def test_handle_scheduler_event_ignores_other_event_codes(env):
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_EXECUTED, job_id="sched_ok_1", exception=None)
+    )
+
+    assert env.status_repo.get("sched_ok_1") is None
