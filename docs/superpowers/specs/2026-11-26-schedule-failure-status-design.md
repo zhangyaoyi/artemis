@@ -65,3 +65,19 @@
 - 监听器回调的具体形态（模块级函数 vs scheduler 实例方法绑定的边界）
 - `run_scheduled_task` 中异常摘要的截断长度与清洗（进 SQLite TEXT 列）
 - 单测覆盖点：tests/unit/admin_console 现有调度器测试如何注入 misfire/error 事件
+
+## 已接受的边界（终审后补充,2026-11-26）
+
+- **missed/被拒/异常的 once 任务:状态行写入了,但没有任何界面可读。**
+  once 任务错过触发点或入队失败后,其 job 已从调度器移除,而
+  `schedule_run_status` 的唯一读取方是 `_serialize_job`（要求 job 仍在
+  jobstore 中）;此时任务又从未入队,连 tasks/sessions 视图也没有记录。
+  状态行留在 DB 里可查询,但仅失败场景产生、增长缓慢。**将其表面化
+  （如调度列表展示已终止的 once 记录）超出本方案"无 UI 改动"边界,
+  归入方案 C 的运行历史范畴,待产品决策。**
+- 同一 cron 调度的重叠运行（任务耗时 > 触发周期）终态回写为
+  last-writer-wins,单行 `last_status` 模型的固有语义。
+- 入队防抖去重路径（1 秒内同 goal 重复提交）返回的是既有 queue item,
+  不会带上新提交的 `schedule_id`;该次触发的终态不回写,`last_status`
+  停留在 `queued` 至下次触发。触发面窄（同 goal、同端点、1 秒窗口）。
+- 空消息异常（`str(exc)` 为空）产生 `error: ` 前缀但无原因内容。
