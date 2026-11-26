@@ -766,6 +766,23 @@ async def test_enqueue_tasks_unified_ingress():
 
 
 @pytest.mark.asyncio
+async def test_enqueue_tasks_propagates_schedule_id():
+    """Verify enqueue_tasks propagates schedule_id into the queue item for status writeback."""
+    with (
+        patch.object(TaskQueueService, "ensure_worker_running"),
+        patch(
+            "apps.admin_console.services.task_queue_service.DeviceExecutionLock.reserve",
+            return_value="mock-ticket-sched",
+        ),
+    ):
+        res = await task_queue_service.enqueue_tasks(
+            ["Scheduled goal"], schedule_id="sched_abc123"
+        )
+    assert res["status"] in ("started", "queued")
+    assert res["tasks"][0]["schedule_id"] == "sched_abc123"
+
+
+@pytest.mark.asyncio
 async def test_queue_worker_notifies_conversation():
     """Verify queue_worker calls notify() when conversation_id is attached to task."""
     executed_cmds = []
