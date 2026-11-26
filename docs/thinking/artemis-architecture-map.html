@@ -1,0 +1,541 @@
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>ARTEMIS 架构图谱</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap">
+<style>
+  /* 设计计划：工程制图感 —— 冷调纸面 + 单一信号蓝标记内核；
+     三张图按"宏观 → 内核 → 对照"的缩放顺序排列，图为主、字为辅。 */
+  :root {
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --fg: #141c26;
+    --muted: #5c6b7e;
+    --line: #dce3ec;
+    --accent: #1a56db;
+    --accent-ink: #ffffff;
+    --accent-soft: #e7eefc;
+    --font-display: "Space Grotesk", "Noto Sans SC", system-ui, sans-serif;
+    --font-body: "Noto Sans SC", "Space Grotesk", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0d1420;
+      --surface: #141c2a;
+      --fg: #e7edf5;
+      --muted: #93a3b8;
+      --line: #273346;
+      --accent: #5b85f4;
+      --accent-ink: #0d1420;
+      --accent-soft: #1b2a47;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0d1420;
+    --surface: #141c2a;
+    --fg: #e7edf5;
+    --muted: #93a3b8;
+    --line: #273346;
+    --accent: #5b85f4;
+    --accent-ink: #0d1420;
+    --accent-soft: #1b2a47;
+    color-scheme: dark;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-body);
+    line-height: 1.65;
+  }
+  .wrap {
+    max-width: 1020px;
+    margin-inline: auto;
+    padding-block: 2.5rem 4rem;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+
+  /* ---- 页眉 ---- */
+  .masthead .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 0.5rem;
+  }
+  .masthead h1 {
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: clamp(1.7rem, 4.5vw, 2.5rem);
+    line-height: 1.2;
+    letter-spacing: 0.01em;
+    margin: 0 0 0.75rem;
+    text-wrap: balance;
+  }
+  .lead {
+    color: var(--muted);
+    max-width: 65ch;
+    margin: 0 0 1.25rem;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .chip {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0.2rem 0.7rem;
+    background: var(--surface);
+  }
+
+  /* ---- 图卡片 ---- */
+  .fig {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    margin-block: 1.5rem;
+    overflow: hidden;
+  }
+  .fig-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding: 0.95rem 1.2rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .fig-head .titles { min-width: 0; }
+  .fig-head .no {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted);
+    display: block;
+  }
+  .fig-head h2 {
+    font-family: var(--font-display);
+    font-size: 1.12rem;
+    font-weight: 700;
+    margin: 0.1rem 0 0;
+    text-wrap: balance;
+  }
+  .copy {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    color: var(--fg);
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0.4rem 0.85rem;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+    flex-shrink: 0;
+  }
+  .copy:hover { background: var(--accent-soft); }
+  .copy:focus-visible,
+  a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .diagram {
+    padding: 1.1rem 1.2rem;
+    overflow-x: auto;
+  }
+  .diagram svg { max-width: none; }
+  .fig-note {
+    padding: 0 1.2rem 1.1rem;
+    color: var(--muted);
+    font-size: 0.84rem;
+    line-height: 1.7;
+  }
+  .fig-note code, .steps code {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    background: var(--accent-soft);
+    border-radius: 4px;
+    padding: 0.05em 0.35em;
+  }
+
+  /* ---- 读图指南 ---- */
+  .guide h2 {
+    font-family: var(--font-display);
+    font-size: 1.12rem;
+    font-weight: 700;
+    margin: 2.25rem 0 1rem;
+  }
+  .steps {
+    list-style: none;
+    counter-reset: step;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 0.75rem;
+  }
+  .steps li {
+    counter-increment: step;
+    display: flex;
+    gap: 0.85rem;
+    align-items: baseline;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 0.85rem 1.1rem;
+    min-width: 0;
+  }
+  .steps li::before {
+    content: counter(step, decimal-leading-zero);
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .steps p { margin: 0; min-width: 0; font-size: 0.92rem; }
+
+  footer {
+    margin-top: 2.5rem;
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-family: var(--font-mono);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .copy { transition: none; }
+  }
+</style>
+
+<div class="wrap">
+
+  <header class="masthead">
+    <p class="eyebrow">Android Agent Platform · 分层 × 双 Profile</p>
+    <h1>ARTEMIS 架构图谱</h1>
+    <p class="lead">三张图按缩放顺序读懂框架：先看系统怎么分层，再看 Pro 图怎么转圈，最后对照 Flash 为什么快。每张图可一键复制 Mermaid 源码，直接贴进 GitHub 或 <code>docs/thinking/ARCHITECTURE_CN.md</code>。</p>
+    <div class="chips">
+      <span class="chip">六层架构</span>
+      <span class="chip">Pro 状态机 · 实测自 graph.py</span>
+      <span class="chip">Flash 单循环</span>
+      <span class="chip">Mermaid 可复制</span>
+    </div>
+  </header>
+
+  <figure class="fig">
+    <div class="fig-head">
+      <div class="titles">
+        <span class="no">Fig. 01 · 宏观</span>
+        <h2>六层堆叠：入口归一，内核唯一</h2>
+      </div>
+      <button class="copy" data-copy="src1" aria-label="复制图 1 的 Mermaid 源码">复制 Mermaid</button>
+    </div>
+    <div class="diagram"><pre class="mermaid">
+flowchart TB
+    subgraph L1["① 接入层 · 协议适配，内核唯一"]
+        direction LR
+        CLI["CLI<br/>interfaces/cli"]
+        WEB["Web 控制台<br/>apps/admin_console"]
+        MCPS["MCP Server<br/>mcp_server"]
+        SDK["SDK<br/>sdk · packages/artemis-client"]
+    end
+
+    subgraph L2["② 编排层 · 双 profile"]
+        direction LR
+        PRO["Pro<br/>graph/ LangGraph 状态图"]
+        FLASH["Flash<br/>agents/flash 单循环"]
+    end
+
+    subgraph L3["③ 智能体层 · artemis/agents"]
+        direction LR
+        PLANNER["planner<br/>计划 · 检查项"]
+        OPERATOR["operator ★<br/>决策枢纽"]
+        VAL["validator<br/>执行前安全网"]
+        AID["checker · summarizer<br/>explorer · diagnoser …"]
+    end
+
+    subgraph L4["④ 工具层"]
+        direction LR
+        SHELL["动作壳 click / swipe / input<br/>mcp/action_specs"]
+        MT["笔记 · run_adb_command<br/>search_history · video_analyzer"]
+    end
+
+    subgraph L5["⑤ 设备执行层"]
+        direction LR
+        EX["McpActionExecutor<br/>mcp/action_executor"]
+        CTL["controllers"]
+        DRV["drivers<br/>adb · cloud · mock"]
+        CL["clients"]
+        APK["设备端 Helper APK<br/>UIAutomator2 兜底"]
+    end
+
+    subgraph L6["⑥ 记忆与基础设施 · 横切"]
+        direction LR
+        MEM["memory + data_engine<br/>会话账本 · 压缩历史"]
+        RT["runtime<br/>设备锁 · 守护进程 · 池"]
+        LLMN["llm + services<br/>多模型路由 · 计量"]
+        TEL["telemetry · trace"]
+    end
+
+    L1 ==> L2 ==> L3
+    OPERATOR --> SHELL
+    OPERATOR --> MT
+    VAL --> EX
+    EX --> CTL --> DRV --> CL --> APK
+    MEM -. 喂 prompt · 记账 .-> OPERATOR
+    LLMN -. 模型调用 .-> L3
+    RT -. 预留设备 .-> L5
+
+    classDef core fill:#1a56db,stroke:#0d2f75,color:#ffffff
+    class OPERATOR,PRO core
+    </pre></div>
+    <figcaption class="fig-note">
+      读法：粗箭头是四种入口收敛到同一内核的主干；<b>operator → 工具壳 → executor → drivers → APK</b> 是动作的下行链路，虚线 <b>memory ⇢ operator</b> 是记忆的上行喂给，一来一回构成每一圈。蓝色 = 判定依据认定的内核（graph + operator）；第 ⑥ 层横切所有层，由 <code>ArtemisContext</code>（context.py）贯穿携带。
+    </figcaption>
+  </figure>
+
+  <figure class="fig">
+    <div class="fig-head">
+      <div class="titles">
+        <span class="no">Fig. 02 · 内核</span>
+        <h2>Pro 状态机：每转一圈一个 step</h2>
+      </div>
+      <button class="copy" data-copy="src2" aria-label="复制图 2 的 Mermaid 源码">复制 Mermaid</button>
+    </div>
+    <div class="diagram"><pre class="mermaid">
+flowchart TD
+    START(("START")) --> P["planner<br/>制定 / 更新 task_plan"]
+    P --> C{"convergence 闸门"}
+    C -- continue --> PE["perception<br/>截图 + XML + OCR"]
+    C -- exit_settlement --> ES["exit_settlement<br/>对照原始目标终审结算"]
+    C -- end --> E(("END"))
+
+    PE --> O["operator<br/>LLM 工具循环 → 动作翻译"]
+    O --> EC{"execution_check"}
+    EC -- execute_decisions --> V["validator<br/>XML / 像素校验 → 下发执行"]
+    EC -- review_subgoals --> C
+    V --> S["summarizer<br/>步胶囊 · 历史压缩"]
+    S --> C
+
+    ES -- continue --> PE
+    ES -- end --> E
+
+    classDef core fill:#1a56db,stroke:#0d2f75,color:#ffffff
+    class O core
+    </pre></div>
+    <figcaption class="fig-note">
+      边全部取自 <code>graph.py:1043–1074</code> 的实际接线。operator 节点展开就是它的治理规则：plan gate 弹回未更新计划的动作、DEFERRING_TOOLS 让屏幕动作延迟、burst 上限拒绝批量连点；validator 通过后才经 <code>McpActionExecutor</code> 下发。被拦截的动作形成 execution incident，留在下一轮 operator 上下文里，直到恢复。
+    </figcaption>
+  </figure>
+
+  <figure class="fig">
+    <div class="fig-head">
+      <div class="titles">
+        <span class="no">Fig. 03 · 对照</span>
+        <h2>Flash 单循环：用图换速度</h2>
+      </div>
+      <button class="copy" data-copy="src3" aria-label="复制图 3 的 Mermaid 源码">复制 Mermaid</button>
+    </div>
+    <div class="diagram"><pre class="mermaid">
+flowchart LR
+    G(["goal"]) --> OB
+    subgraph FBOX["Flash 单循环 · 不进图编排，每步约 3–5s"]
+        direction LR
+        OB["observe<br/>截图 + 层级"] --> TH["think<br/>单模型 · 绑定工具"]
+        TH --> AC["act<br/>action_executor"]
+        AC --> OB
+    end
+    TH -. context_compressor 异步摘要 .- H[("压缩历史")]
+    </pre></div>
+    <figcaption class="fig-note">
+      对照 Fig. 02 看差别只在少了三个环节：无 planner 计划、无 validator 执行前安全网、无 checker 终审；换来的是每步 3–5 秒。瞬态控件用 <code>click_sequence</code> 串成原子序列补偿。两者共享同一套 <code>memory/</code> 压缩账本，这是 Flash 不限步数的基础。
+    </figcaption>
+  </figure>
+
+  <section class="guide">
+    <h2>怎么读这三张图</h2>
+    <ol class="steps">
+      <li><p>先跑一遍 Fig. 02 建立心智模型："图在转圈，每圈一个 step"，operator 只是环里的决策节点。</p></li>
+      <li><p>再回 Fig. 01 补空间感：环上每个节点落在哪一层、动作沿哪条线触到设备、记忆从哪条虚线喂回来。</p></li>
+      <li><p>最后用 Fig. 03 校准取舍：选 profile 就是在"可靠性三件套"和"单步时延"之间做减法。</p></li>
+    </ol>
+  </section>
+
+  <footer>分层依据 docs/thinking/ARCHITECTURE_CN.md（2026-11）· Pro 接线核对 artemis/graph/graph.py · 生成于 2026-11-25</footer>
+
+</div>
+
+<script type="text/plain" id="src1">
+flowchart TB
+    subgraph L1["① 接入层 · 协议适配，内核唯一"]
+        direction LR
+        CLI["CLI<br/>interfaces/cli"]
+        WEB["Web 控制台<br/>apps/admin_console"]
+        MCPS["MCP Server<br/>mcp_server"]
+        SDK["SDK<br/>sdk · packages/artemis-client"]
+    end
+
+    subgraph L2["② 编排层 · 双 profile"]
+        direction LR
+        PRO["Pro<br/>graph/ LangGraph 状态图"]
+        FLASH["Flash<br/>agents/flash 单循环"]
+    end
+
+    subgraph L3["③ 智能体层 · artemis/agents"]
+        direction LR
+        PLANNER["planner<br/>计划 · 检查项"]
+        OPERATOR["operator ★<br/>决策枢纽"]
+        VAL["validator<br/>执行前安全网"]
+        AID["checker · summarizer<br/>explorer · diagnoser …"]
+    end
+
+    subgraph L4["④ 工具层"]
+        direction LR
+        SHELL["动作壳 click / swipe / input<br/>mcp/action_specs"]
+        MT["笔记 · run_adb_command<br/>search_history · video_analyzer"]
+    end
+
+    subgraph L5["⑤ 设备执行层"]
+        direction LR
+        EX["McpActionExecutor<br/>mcp/action_executor"]
+        CTL["controllers"]
+        DRV["drivers<br/>adb · cloud · mock"]
+        CL["clients"]
+        APK["设备端 Helper APK<br/>UIAutomator2 兜底"]
+    end
+
+    subgraph L6["⑥ 记忆与基础设施 · 横切"]
+        direction LR
+        MEM["memory + data_engine<br/>会话账本 · 压缩历史"]
+        RT["runtime<br/>设备锁 · 守护进程 · 池"]
+        LLMN["llm + services<br/>多模型路由 · 计量"]
+        TEL["telemetry · trace"]
+    end
+
+    L1 ==> L2 ==> L3
+    OPERATOR --> SHELL
+    OPERATOR --> MT
+    VAL --> EX
+    EX --> CTL --> DRV --> CL --> APK
+    MEM -. 喂 prompt · 记账 .-> OPERATOR
+    LLMN -. 模型调用 .-> L3
+    RT -. 预留设备 .-> L5
+
+    classDef core fill:#1a56db,stroke:#0d2f75,color:#ffffff
+    class OPERATOR,PRO core
+</script>
+
+<script type="text/plain" id="src2">
+flowchart TD
+    START(("START")) --> P["planner<br/>制定 / 更新 task_plan"]
+    P --> C{"convergence 闸门"}
+    C -- continue --> PE["perception<br/>截图 + XML + OCR"]
+    C -- exit_settlement --> ES["exit_settlement<br/>对照原始目标终审结算"]
+    C -- end --> E(("END"))
+
+    PE --> O["operator<br/>LLM 工具循环 → 动作翻译"]
+    O --> EC{"execution_check"}
+    EC -- execute_decisions --> V["validator<br/>XML / 像素校验 → 下发执行"]
+    EC -- review_subgoals --> C
+    V --> S["summarizer<br/>步胶囊 · 历史压缩"]
+    S --> C
+
+    ES -- continue --> PE
+    ES -- end --> E
+
+    classDef core fill:#1a56db,stroke:#0d2f75,color:#ffffff
+    class O core
+</script>
+
+<script type="text/plain" id="src3">
+flowchart LR
+    G(["goal"]) --> OB
+    subgraph FBOX["Flash 单循环 · 不进图编排，每步约 3–5s"]
+        direction LR
+        OB["observe<br/>截图 + 层级"] --> TH["think<br/>单模型 · 绑定工具"]
+        TH --> AC["act<br/>action_executor"]
+        AC --> OB
+    end
+    TH -. context_compressor 异步摘要 .- H[("压缩历史")]
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
+<script>
+(function () {
+  var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: "base",
+    fontFamily: '"Noto Sans SC", "Space Grotesk", system-ui, sans-serif',
+    themeVariables: dark
+      ? {
+          primaryColor: "#1b2a47",
+          primaryTextColor: "#e7edf5",
+          primaryBorderColor: "#33456295",
+          lineColor: "#5b85f4",
+          clusterBkg: "#111a27",
+          clusterBorder: "#273346",
+          titleColor: "#e7edf5",
+          edgeLabelBackground: "#141c2a"
+        }
+      : {
+          primaryColor: "#e7eefc",
+          primaryTextColor: "#141c26",
+          primaryBorderColor: "#c4d3ee",
+          lineColor: "#1a56db",
+          clusterBkg: "#fbfcfe",
+          clusterBorder: "#dce3ec",
+          titleColor: "#141c26",
+          edgeLabelBackground: "#ffffff"
+        }
+  });
+})();
+</script>
+
+<script>
+(function () {
+  var buttons = document.querySelectorAll("button.copy");
+  buttons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var holder = document.getElementById(btn.getAttribute("data-copy"));
+      if (!holder) return;
+      var text = holder.textContent.trim();
+      var flash = function (label, ok) {
+        var prev = "复制 Mermaid";
+        btn.textContent = label;
+        btn.classList.toggle("ok", ok);
+        setTimeout(function () {
+          btn.textContent = prev;
+          btn.classList.remove("ok");
+        }, 1600);
+      };
+      var viaTextarea = function () {
+        try {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          var done = document.execCommand("copy");
+          document.body.removeChild(ta);
+          flash(done ? "已复制 ✓" : "复制失败", done);
+        } catch (e) {
+          flash("复制失败", false);
+        }
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          function () { flash("已复制 ✓", true); },
+          viaTextarea
+        );
+      } else {
+        viaTextarea();
+      }
+    });
+  });
+})();
+</script>
