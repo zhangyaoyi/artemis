@@ -95,14 +95,64 @@ class ScheduleStatusRepository:
             conn.commit()
 
     def add_run(self, job_id: str, run_at: str, session_id: str | None, status: str) -> None:
-        """Append one fired run to the schedule's history."""
+        """Append one fired run to the schedule's history.
+
+        A non-null session identifies the actual task run. Treat it as
+        idempotent so a debounced schedule fire or a terminal-status race
+        cannot create two history rows for the same run.
+        """
         with db_session(self.db_path) as conn:
             self._ensure_table(conn)
+            if session_id is not None:
+                existing = conn.execute(
+                    "SELECT 1 FROM schedule_run_history "
+                    "WHERE job_id = ? AND session_id = ? LIMIT 1",
+                    (job_id, session_id),
+                ).fetchone()
+                if existing:
+                    return
             conn.execute(
                 "INSERT INTO schedule_run_history (job_id, run_at, session_id, status) "
                 "VALUES (?, ?, ?, ?)",
                 (job_id, run_at, session_id, status),
             )
+            conn.commit()
+
+    def update_run_status(
+        self,
+        job_id: str,
+        session_id: str,
+        status: str,
+        run_at: str,
+    ) -> None:
+        """Persist a task run's terminal status in schedule history.
+
+        Normally the queued history row already exists. If a very fast
+        worker finishes before the scheduler callback records that row,
+        insert the terminal row here; the idempotent ``add_run`` call will
+        then leave this authoritative status untouched.
+        """
+        with db_session(self.db_path) as conn:
+            self._ensure_table(conn)
+            result = conn.execute(
+                """
+                UPDATE schedule_run_history
+                SET status = ?
+                WHERE id = (
+                    SELECT id FROM schedule_run_history
+                    WHERE job_id = ? AND session_id = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                )
+                """,
+                (status, job_id, session_id),
+            )
+            if result.rowcount == 0:
+                conn.execute(
+                    "INSERT INTO schedule_run_history (job_id, run_at, session_id, status) "
+                    "VALUES (?, ?, ?, ?)",
+                    (job_id, run_at, session_id, status),
+                )
             conn.commit()
 
     def list_runs(self, job_id: str, limit: int = 100) -> list[dict[str, Any]]:

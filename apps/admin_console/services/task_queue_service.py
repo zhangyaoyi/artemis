@@ -852,7 +852,16 @@ class TaskQueueService:
         try:
             if schedule_status_repository.get(schedule_id) is None:
                 return
-            schedule_status_repository.set(schedule_id, datetime.now().isoformat(), new_status)
+            now_iso = datetime.now().isoformat()
+            schedule_status_repository.set(schedule_id, now_iso, new_status)
+            session_id = task_item.get("session_id")
+            if session_id:
+                schedule_status_repository.update_run_status(
+                    schedule_id,
+                    str(session_id),
+                    new_status,
+                    now_iso,
+                )
         except (OSError, sqlite3.Error) as exc:
             logger.warning(
                 "Could not write terminal status '%s' back to schedule %s: %s",

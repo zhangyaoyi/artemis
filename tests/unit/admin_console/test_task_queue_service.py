@@ -1136,12 +1136,19 @@ def test_update_linked_schedule_status_writes_when_row_exists():
     fake_repo.get.return_value = {"job_id": "sched_1", "last_status": "queued"}
 
     with patch.object(queue_module, "schedule_status_repository", fake_repo):
-        TaskQueueService._update_linked_schedule_status({"schedule_id": "sched_1"}, "completed")
+        TaskQueueService._update_linked_schedule_status(
+            {"schedule_id": "sched_1", "session_id": "session-1"}, "completed"
+        )
 
     fake_repo.set.assert_called_once()
     args = fake_repo.set.call_args[0]
     assert args[0] == "sched_1"
     assert args[2] == "completed"
+    fake_repo.update_run_status.assert_called_once()
+    history_args = fake_repo.update_run_status.call_args[0]
+    assert history_args[0] == "sched_1"
+    assert history_args[1] == "session-1"
+    assert history_args[2] == "completed"
 
 
 def test_update_linked_schedule_status_skips_missing_row():
@@ -1219,6 +1226,9 @@ async def test_worker_failure_writeback_to_schedule():
         args = fake_repo.set.call_args[0]
         assert args[0] == "sched_lifecycle"
         assert args[2] == "failed"
+        history_args = fake_repo.update_run_status.call_args[0]
+        assert history_args[0] == "sched_lifecycle"
+        assert history_args[2] == "failed"
 
         task = state.worker_task
         if task and not task.done():
