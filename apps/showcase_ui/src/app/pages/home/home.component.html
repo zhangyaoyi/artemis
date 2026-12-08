@@ -878,8 +878,8 @@
               </div>
             }
 
-            <!-- STATE B-1: EMULATOR LAUNCHING / DEVICE BOOTING LIVE TRACKER -->
-            @if (isEmulatorLaunching() || (!isDeviceReady() && adbProbe()?.summary === 'Device Booting')) {
+            <!-- STATE B-1: EMULATOR LAUNCHING / EMULATOR BOOTING LIVE TRACKER -->
+            @if (isEmulatorLaunching() || isEmulatorBooting()) {
               <div class="emulator-boot-tracker-container">
                 <div class="emulator-boot-tracker-card">
                   <div class="tracker-header">
@@ -1054,7 +1054,7 @@
             }
 
             <!-- STATE B-3: NO DEVICE DETECTED / READY TO CONNECT GUIDE -->
-            @if (showConnectionMethods() || (!isDeviceReady() && !isEmulatorLaunching() && adbProbe()?.summary !== 'Device Booting' && adbProbe()?.summary !== 'Device Unauthorized' && adbProbe()?.summary !== 'Device Locked' && adbProbe()?.summary !== 'Lock State Unknown' && adbProbe()?.status !== 'fail' && emulatorLaunchState()?.status !== 'failed')) {
+            @if (showConnectionMethods() || (!isDeviceReady() && !isEmulatorLaunching() && adbProbe()?.summary !== 'Device Booting' && adbProbe()?.summary !== 'Device Not Accessible' && adbProbe()?.summary !== 'Device Unauthorized' && adbProbe()?.summary !== 'Device Locked' && adbProbe()?.summary !== 'Lock State Unknown' && adbProbe()?.status !== 'fail' && emulatorLaunchState()?.status !== 'failed')) {
               <div class="foolproof-guide-container">
                 <!-- Method Selection Nav Cards -->
                 <div class="connection-methods-nav">
@@ -1643,6 +1643,25 @@
               </div>
             }
 
+            <!-- STATE C: PHYSICAL DEVICE IS BOOTING (not an emulator launch) -->
+            @if (isPhysicalDeviceBooting()) {
+              <div class="device-locked-panel">
+                <div class="device-locked-card">
+                  <span class="material-symbols-outlined alert-icon">smartphone</span>
+                  <div class="locked-details">
+                    <div class="locked-title">Android Device Is Booting</div>
+                    <div class="locked-desc">
+                      {{ adbProbe()?.description }}
+                    </div>
+                  </div>
+                  <button type="button" class="btn-check-unlock" [disabled]="isRefreshingDiagnostics()" (click)="refreshReadiness()">
+                    <span class="material-symbols-outlined" [class.spinning]="isRefreshingDiagnostics()">refresh</span>
+                    <span>{{ isRefreshingDiagnostics() ? 'Checking...' : 'Check Again' }}</span>
+                  </button>
+                </div>
+              </div>
+            }
+
             <!-- STATE C: CONNECTED DEVICE IS LOCKED / LOCK STATE UNVERIFIED -->
             @if (adbProbe()?.status === 'warn' && (adbProbe()?.summary === 'Device Locked' || adbProbe()?.summary === 'Lock State Unknown')) {
               <div class="device-locked-panel">
@@ -1698,6 +1717,25 @@
                     <div class="unauth-title">USB Debugging Authorization Pending</div>
                     <div class="unauth-desc">
                       Your Android device was detected, but it requires authorization. Please unlock your phone screen and tap <strong>"Allow USB Debugging"</strong>.
+                    </div>
+                  </div>
+                  <button type="button" class="btn-retry-auth" (click)="restartAdbServer()">
+                    <span class="material-symbols-outlined">refresh</span>
+                    <span>{{ isRemoteAdbServer() ? 'Refresh Devices' : 'Restart ADB & Check' }}</span>
+                  </button>
+                </div>
+              </div>
+            }
+
+            <!-- STATE C: DEVICE ADB CANNOT ACCESS (e.g. missing udev rules on Linux) -->
+            @if (adbProbe()?.status === 'warn' && adbProbe()?.summary === 'Device Not Accessible') {
+              <div class="unauthorized-panel">
+                <div class="unauthorized-card">
+                  <span class="material-symbols-outlined alert-icon">usb_off</span>
+                  <div class="unauth-details">
+                    <div class="unauth-title">ADB Cannot Access This Device</div>
+                    <div class="unauth-desc">
+                      {{ adbProbe()?.description }}
                     </div>
                   </div>
                   <button type="button" class="btn-retry-auth" (click)="restartAdbServer()">

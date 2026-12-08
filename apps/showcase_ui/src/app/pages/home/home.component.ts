@@ -373,6 +373,8 @@ export class HomeComponent implements OnInit, OnDestroy {
   public launchingAvd = computed(() => this.systemService.launchingAvd());
   public emulatorLaunchState = computed(() => this.systemService.emulatorLaunchState());
   public isEmulatorLaunching = computed(() => this.systemService.isEmulatorLaunching());
+  public isEmulatorBooting = computed(() => this.systemService.isEmulatorBooting());
+  public isPhysicalDeviceBooting = computed(() => this.systemService.isPhysicalDeviceBooting());
   public showLaunchLogs = signal<boolean>(false);
   
   // Probes

@@ -2,7 +2,7 @@ import { provideHttpClient, withXhr } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 
-import { SystemReadinessReport } from '../core/models/system.model';
+import { DeviceInfo, ProbeResult, SystemReadinessReport } from '../core/models/system.model';
 import { SystemService } from './system.service';
 
 describe('SystemService readiness polling', () => {
@@ -219,5 +219,38 @@ describe('SystemService readiness polling', () => {
 
     // saveDefaultModel triggers a GET refresh of the same URL, same as updateApiKey does.
     http.expectOne('/api/system/model-config-env');
+  });
+
+  describe('booting devices', () => {
+    const loadReportWithBootingDevice = (device: DeviceInfo): void => {
+      const bootingProbe: ProbeResult = {
+        id: 'android_adb',
+        category: 'device',
+        title: 'Device / Emulator Connected',
+        status: 'warn',
+        is_blocker: true,
+        summary: 'Device Booting',
+        description: 'Device is booting.',
+        metadata: { devices: [device] },
+        actions: []
+      };
+
+      service.fetchReadiness().subscribe();
+      http.expectOne('/api/system/readiness').flush({ ...report(10), probes: [bootingProbe] });
+    };
+
+    it('hands a booting emulator to the emulator launch tracker', () => {
+      loadReportWithBootingDevice({ serial: 'emulator-5554', state: 'offline', is_emulator: true } as DeviceInfo);
+
+      expect(service.isEmulatorBooting()).toBeTrue();
+      expect(service.isPhysicalDeviceBooting()).toBeFalse();
+    });
+
+    it('does not present a booting phone as an emulator launch', () => {
+      loadReportWithBootingDevice({ serial: 'phone-1', state: 'offline', is_emulator: false } as DeviceInfo);
+
+      expect(service.isEmulatorBooting()).toBeFalse();
+      expect(service.isPhysicalDeviceBooting()).toBeTrue();
+    });
   });
 });

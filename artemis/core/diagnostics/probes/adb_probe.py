@@ -35,6 +35,11 @@ from artemis.platform import OSType, platform
 from artemis.toolchain import toolchain
 from artemis.utils.logger import get_logger
 
+#: ADB device states in which the device is still coming up and will become
+#: ready on its own. Any other non-ready state (``no permissions``, ``recovery``,
+#: ``sideload``, ...) needs the user to act, so it is not reported as booting.
+_BOOTING_ADB_STATES = frozenset({"offline", "authorizing", "connecting", "booting", "rescue"})
+
 logger = get_logger(__name__)
 
 
@@ -501,6 +506,10 @@ class AdbDeviceProbe(BaseProbe):
 
                 serial = parts[0]
                 state = parts[1]
+                if state == "no" and len(parts) > 2 and parts[2] == "permissions":
+                    # Linux reports "no permissions (missing udev rules? ...)" when
+                    # udev denies this user access to the device's USB interface.
+                    state = "no permissions"
                 extra_tokens = parts[2:]
 
                 model = None
@@ -583,6 +592,43 @@ class AdbDeviceProbe(BaseProbe):
                     logger.debug(f"Failed to enrich device {dev.serial}: {exc}")
 
         return devices
+
+    def _not_accessible(
+        self, adb_path: str, serial: str, state: str, metadata: dict[str, Any]
+    ) -> ProbeResult:
+        """Report an attached device that ADB can see but is not allowed to talk to."""
+        description = f"Device detected ({serial}), but ADB cannot access it (state: {state})."
+        if state == "no permissions" and platform.os_type == OSType.LINUX:
+            description += (
+                " Linux is blocking USB access: add a udev rule for this device "
+                '(SUBSYSTEM=="usb", ATTR{idVendor}=="<vendor id>", MODE="0666", '
+                'GROUP="plugdev"), then run "sudo udevadm control --reload-rules && '
+                'sudo udevadm trigger" and replug the phone.'
+            )
+        else:
+            description += " Unplug and replug the device, then restart the ADB server."
+        return ProbeResult(
+            id=self.probe_id,
+            category=self.category,
+            title="Device / Emulator Connected",
+            status=ProbeStatus.WARN,
+            is_blocker=self.is_blocker,
+            summary="Device Not Accessible",
+            description=description,
+            metadata=metadata,
+            actions=[
+                ProbeAction(
+                    action_type="hint",
+                    label="Replug the Device",
+                    payload=f"Unplug {serial}, plug it back in, then restart the ADB server.",
+                ),
+                ProbeAction(
+                    action_type="command",
+                    label="Restart ADB Server",
+                    payload=f"{adb_path} kill-server && {adb_path} start-server",
+                ),
+            ],
+        )
 
     async def probe(self) -> ProbeResult:
         """Run complete ADB, device, and local AVD connectivity probe."""
@@ -793,6 +839,8 @@ class AdbDeviceProbe(BaseProbe):
             else:
                 first_serial = devices[0].serial
                 first_state = devices[0].state
+                if first_state not in _BOOTING_ADB_STATES:
+                    return self._not_accessible(adb_path, first_serial, first_state, metadata)
                 return ProbeResult(
                     id=self.probe_id,
                     category=self.category,

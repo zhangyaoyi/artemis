@@ -353,6 +353,83 @@ async def test_adb_probe_prefers_unlocked_device_when_one_is_locked(monkeypatch)
     assert result.metadata["active_device"]["is_locked"] is False
 
 
+def _adb_probe_without_ready_device(monkeypatch, device_state: str) -> AdbDeviceProbe:
+    """Build an ADB probe that sees one attached device in ``device_state``."""
+    from artemis.core.diagnostics.schema import DeviceInfo
+
+    probe = AdbDeviceProbe()
+    monkeypatch.setattr(probe, "_locate_adb", lambda: "/usr/bin/adb")
+    monkeypatch.setattr(probe, "_get_adb_version", AsyncMock(return_value="1.0.41"))
+    monkeypatch.setattr(probe, "_locate_emulator", lambda: "/usr/bin/emulator")
+    monkeypatch.setattr(probe, "_list_installed_avds", lambda _: [])
+    device = DeviceInfo(serial="phone-1", state=device_state, model="Pixel 8")
+    monkeypatch.setattr(probe, "_parse_adb_devices", AsyncMock(return_value=[device]))
+    return probe
+
+
+@pytest.mark.asyncio
+async def test_adb_probe_keeps_reporting_offline_device_as_booting(monkeypatch):
+    """An offline device really is booting, so the booting summary stays."""
+    probe = _adb_probe_without_ready_device(monkeypatch, "offline")
+
+    result = await probe.probe()
+
+    assert result.status == ProbeStatus.WARN
+    assert result.summary == "Device Booting"
+
+
+@pytest.mark.asyncio
+async def test_adb_probe_reports_blocked_device_as_not_accessible_on_linux(monkeypatch):
+    """A device blocked by missing udev rules is not booting; Linux users get the udev fix."""
+    from artemis.platform import OSType
+
+    monkeypatch.setattr(
+        "artemis.core.diagnostics.probes.adb_probe.platform", Mock(os_type=OSType.LINUX)
+    )
+    probe = _adb_probe_without_ready_device(monkeypatch, "no permissions")
+
+    result = await probe.probe()
+
+    assert result.status == ProbeStatus.WARN
+    assert result.summary == "Device Not Accessible"
+    assert "phone-1" in result.description
+    assert "udev" in result.description
+    assert "booting" not in result.description.lower()
+
+
+@pytest.mark.asyncio
+async def test_adb_probe_reports_blocked_device_as_not_accessible_off_linux(monkeypatch):
+    """Outside Linux the udev advice is wrong, so it must not be given."""
+    from artemis.platform import OSType
+
+    monkeypatch.setattr(
+        "artemis.core.diagnostics.probes.adb_probe.platform", Mock(os_type=OSType.WINDOWS)
+    )
+    probe = _adb_probe_without_ready_device(monkeypatch, "no permissions")
+
+    result = await probe.probe()
+
+    assert result.summary == "Device Not Accessible"
+    assert "udev" not in result.description
+
+
+@pytest.mark.asyncio
+async def test_adb_probe_keeps_the_full_no_permissions_state(monkeypatch):
+    """``no permissions (...)`` is one state, not a device in a state called ``no``."""
+    adb_output = (
+        b"List of devices attached\n"
+        b"3C111JEKB11230       no permissions (missing udev rules? user is in the plugdev group); "
+        b"see [http://developer.android.com/tools/device.html] usb:1-1 transport_id:1\n"
+    )
+    adb = Mock(returncode=0, communicate=AsyncMock(return_value=(adb_output, b"")))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=adb))
+
+    devices = await AdbDeviceProbe()._parse_adb_devices("adb")
+
+    assert [device.serial for device in devices] == ["3C111JEKB11230"]
+    assert devices[0].state == "no permissions"
+
+
 @pytest.mark.asyncio
 async def test_llm_credentials_probe_structure():
     """Verify LLMCredentialsProbe returns correct category and schema."""

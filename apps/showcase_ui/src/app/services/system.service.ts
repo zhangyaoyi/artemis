@@ -89,6 +89,20 @@ export class SystemService {
     return adb?.status === 'pass' || adb?.summary === 'Device Locked';
   });
 
+  // A "Device Booting" probe lists the attached device that is not ready yet.
+  private bootingDevice = computed<DeviceInfo | null>(() => {
+    if (this.isDeviceReady() || this.adbProbe()?.summary !== 'Device Booting') {
+      return null;
+    }
+    return this.connectedDevices()[0] ?? null;
+  });
+  /** A booting emulator belongs in the emulator launch tracker, even when started outside the UI. */
+  public isEmulatorBooting = computed(() => this.bootingDevice()?.is_emulator === true);
+  /** A booting phone is not an emulator launch; it only gets a waiting notice. */
+  public isPhysicalDeviceBooting = computed(
+    () => this.bootingDevice() !== null && !this.isEmulatorBooting()
+  );
+
   // Step-level counting matching the 3-step onboarding guide
   public totalStepCount = computed(() => 3);
   public passedStepCount = computed(() => {
