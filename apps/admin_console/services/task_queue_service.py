@@ -881,6 +881,8 @@ class TaskQueueService:
         queue item, not from the schedule's status row -- a `once` schedule's
         row is deleted as soon as its task is enqueued.
         """
+        if not schedule_alert_service.is_enabled():
+            return
         if not task_item.get("schedule_id") or new_status != "failed":
             return
         status = trace_store.read_status(str(sess_id)) if sess_id else None
@@ -979,6 +981,7 @@ class TaskQueueService:
         device_serial: str | None,
         endpoint: AdbEndpoint,
         now: float,
+        schedule_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Return the short-circuit response for a duplicate submission, if any."""
         # 1. Deduplication by session_id: if session_id is already running or queued, do not re-enqueue
@@ -1017,6 +1020,9 @@ class TaskQueueService:
                     if isinstance(item, dict)
                     and item.get("status") == "pending"
                     and item.get("goal") == first_goal
+                    # A scheduled run gets its own item: it must carry its
+                    # schedule, or a later failure could not be attributed.
+                    and item.get("schedule_id") == schedule_id
                     and (not device_serial or item.get("device_serial") == device_serial)
                     and item.get("adb_endpoint", {}).get("identity") == endpoint.identity
                     and (now - float(item.get("created_at", 0))) < 1.0
@@ -1153,7 +1159,7 @@ class TaskQueueService:
         endpoint = current_adb_endpoint()
 
         duplicate_response = cls._find_duplicate_submission(
-            goals, session_id, device_serial, endpoint, now
+            goals, session_id, device_serial, endpoint, now, schedule_id
         )
         if duplicate_response is not None:
             return duplicate_response

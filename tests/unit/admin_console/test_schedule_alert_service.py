@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+import threading
 
 import httpx
 import pytest
@@ -21,7 +22,9 @@ from apps.admin_console.services.schedule_alert_service import (
 def _configure(monkeypatch, repo="octo/alerts", label=None):
     monkeypatch.setenv("ARTEMIS_GITHUB_TOKEN", "t0k3n")
     monkeypatch.setenv("ARTEMIS_GITHUB_ISSUE_REPO", repo)
-    if label is not None:
+    if label is None:
+        monkeypatch.setenv("ARTEMIS_GITHUB_ISSUE_LABEL", "schedule-failure")
+    else:
         monkeypatch.setenv("ARTEMIS_GITHUB_ISSUE_LABEL", label)
 
 
@@ -67,6 +70,7 @@ def _failure(**overrides):
 def test_report_is_noop_when_unconfigured(monkeypatch):
     monkeypatch.delenv("ARTEMIS_GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("ARTEMIS_GITHUB_ISSUE_REPO", raising=False)
+    monkeypatch.delenv("ARTEMIS_GITHUB_ISSUE_LABEL", raising=False)
 
     def handler(request):
         raise AssertionError("no request expected")
@@ -170,8 +174,11 @@ def test_report_truncates_long_text_and_keeps_body_intact(monkeypatch):
 
     assert report_schedule_failure(**_failure(reason=reason)) is True
     body = json.loads(requests[1].content)["body"]
-    assert len(body) < 8500
-    assert body.count("\n````\n") == 4  # two fenced blocks, an opening and a closing fence each
+    inner = reason[:4000]
+    assert inner in body  # truncated, and otherwise verbatim
+    fence = "`" * 4001  # one backtick longer than the 4000 it must not let close it
+    assert body.count(f"\n{fence}\n") == 2  # the reason's opening and closing fence
+    assert body.count("\n````\n") == 2  # the goal's fences
 
 
 @pytest.mark.parametrize("status", [404, 403, 429, 500])
@@ -200,8 +207,9 @@ def test_report_survives_network_error(monkeypatch, caplog):
     assert "t0k3n" not in caplog.text
 
 
-def test_report_treats_malformed_repo_as_disabled(monkeypatch, caplog):
-    _configure(monkeypatch, repo="not-a-repo")
+@pytest.mark.parametrize("repo", ["not-a-repo", "octo/..", "./alerts", "octo/."])
+def test_report_treats_malformed_repo_as_disabled(monkeypatch, caplog, repo):
+    _configure(monkeypatch, repo=repo)
 
     def handler(request):
         raise AssertionError("no request expected")
@@ -215,6 +223,7 @@ def test_report_treats_malformed_repo_as_disabled(monkeypatch, caplog):
 
 
 def test_submit_runs_report_on_background_thread(monkeypatch):
+    _configure(monkeypatch)
     seen = []
     monkeypatch.setattr(alert_module, "report_schedule_failure", lambda **kw: seen.append(kw))
 
@@ -222,4 +231,85 @@ def test_submit_runs_report_on_background_thread(monkeypatch):
     thread.join(timeout=2)
 
     assert thread.daemon is True
-    assert seen == [_failure()]
+    assert seen == [_failure(schedule_id=None)]
+
+
+@pytest.mark.parametrize("body", [[1, 2], None])
+def test_report_survives_non_object_error_body(monkeypatch, caplog, body):
+    _configure(monkeypatch)
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200)
+        return httpx.Response(500, json=body)
+
+    _install_transport(monkeypatch, handler)
+
+    with caplog.at_level(logging.WARNING):
+        assert report_schedule_failure(**_failure()) is False
+    assert "500" in caplog.text
+
+
+def test_report_never_logs_the_token_echoed_by_github(monkeypatch, caplog):
+    _configure(monkeypatch)
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200)
+        return httpx.Response(401, json={"message": "Bad credentials: t0k3n"})
+
+    _install_transport(monkeypatch, handler)
+
+    with caplog.at_level(logging.WARNING):
+        assert report_schedule_failure(**_failure()) is False
+    assert "Bad credentials" in caplog.text
+    assert "t0k3n" not in caplog.text
+
+
+def test_report_never_logs_the_token_from_transport_errors(monkeypatch, caplog):
+    _configure(monkeypatch)
+
+    def handler(request):
+        raise httpx.LocalProtocolError("Illegal header value b'Bearer t0k3n'")
+
+    _install_transport(monkeypatch, handler)
+
+    with caplog.at_level(logging.WARNING):
+        assert report_schedule_failure(**_failure()) is False
+    assert "Illegal header value" in caplog.text
+    assert "t0k3n" not in caplog.text
+
+
+def test_report_widens_fence_when_reason_contains_four_backticks(monkeypatch):
+    _configure(monkeypatch)
+    requests = _recording_transport(monkeypatch)
+    reason = "line\n````\nsomething that looks like the end\n````\nline"
+
+    assert report_schedule_failure(**_failure(reason=reason)) is True
+    body = json.loads(requests[1].content)["body"]
+    assert body.count("\n`````\n") == 2  # the reason's fences
+    opening = body.index("\n`````\n")
+    assert body[opening + 7 :].startswith("line\n````\n")  # the inner fences are kept as text
+
+
+def test_submit_starts_no_thread_when_disabled(monkeypatch):
+    monkeypatch.delenv("ARTEMIS_GITHUB_TOKEN", raising=False)
+
+    thread = submit_schedule_failure(**_failure())
+
+    assert thread is None
+
+
+def test_submit_survives_thread_start_failure(monkeypatch, caplog):
+    _configure(monkeypatch)
+
+    def fail(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", fail)
+
+    with caplog.at_level(logging.WARNING):
+        thread = submit_schedule_failure(**_failure())
+
+    assert thread is None
+    assert "can't start new thread" in caplog.text

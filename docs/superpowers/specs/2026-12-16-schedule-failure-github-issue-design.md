@@ -118,3 +118,11 @@ GitHub 在标签不存在时会拒绝创建 Issue。所以创建 Issue 前先确
 - 修改 `apps/admin_console/services/task_queue_service.py`
 - 修改 `.env.example`
 - 新增测试，并在现有的 `test_task_scheduler_service.py` 和 `test_task_queue_service.py` 中补充用例
+
+## 实现后根据审查补充的约定
+
+- **查不到 schedule 名称时**：Issue 正文额外列出该 schedule 的编号，方便查找。
+- **schedule 名称的记录时点**：创建、修改 schedule 时以及调度器启动时，会把 schedule 对应的 preset 名称和任务目标记在内存里。这样一次性 schedule 执行失败后即使 job 已被移除，Issue 仍然能写出名称和任务目标。
+- **与手动任务重复时**：如果一秒内已有相同任务目标的手动任务在排队，schedule 发起的这次运行会单独排队，不再合并。否则这次运行失败时无法归属到 schedule，也就不会创建 Issue。
+- **未配置时的行为**：未配置令牌和仓库时，不会查询 schedule 信息，也不会读取任务的失败记录。
+- **代码块的围栏**：围栏长度会比内容中最长的反引号串多一个，避免内容提前结束代码块。

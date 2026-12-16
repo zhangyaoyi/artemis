@@ -24,6 +24,7 @@ APScheduler's job store has no place for).
 
 import asyncio
 import logging
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -72,22 +73,61 @@ def _format_schedule_error(exc: Any) -> str:
     return "error: " + " ".join(str(exc).split())[:200]
 
 
-def _schedule_name_for_job(job_id: str) -> str:
-    """The preset title behind a job, or a placeholder once the job is gone."""
+# schedule_id -> {"title", "goal"}. Kept apart from APScheduler's job store
+# because a failed `once` job is removed before its failure event is delivered,
+# and a misfire can concern a job the store no longer has.
+_schedule_contexts: dict[str, dict[str, Any]] = {}
+
+
+def _remember_schedule(preset_id: str, schedule_id: str) -> None:
+    """Records which preset a schedule runs, so a later failure can still name it."""
+    preset = task_preset_repository.get(preset_id)
+    if preset:
+        _schedule_contexts[schedule_id] = {"title": preset["title"], "goal": preset["goal"]}
+
+
+def _schedule_context_for_job(job_id: str) -> dict[str, Any] | None:
+    """The remembered preset behind a job, looked up from the job store if not remembered yet."""
+    context = _schedule_contexts.get(job_id)
+    if context is not None:
+        return context
     try:
         job = task_scheduler_service.scheduler.get_job(job_id)
         preset = task_preset_repository.get(job.args[0]) if job is not None else None
-    except (AttributeError, JobLookupError, KeyError, TypeError):
-        preset = None
-    return preset["title"] if preset else "(未知 schedule)"
+    except (AttributeError, JobLookupError, KeyError, OSError, TypeError, sqlite3.Error):
+        # Best effort only: a missing name must not cost the alert.
+        return None
+    if not preset:
+        return None
+    context = {"title": preset["title"], "goal": preset["goal"]}
+    _schedule_contexts[job_id] = context
+    return context
 
 
 def _report_scheduler_event_failure(job_id: str, stage: str, reason: str) -> None:
     """Alerts on a scheduler-event failure. Runs on the event loop, so it must not block."""
+    if not schedule_alert_service.is_enabled():
+        return
+    context = _schedule_context_for_job(job_id)
     schedule_alert_service.submit_schedule_failure(
-        schedule_name=_schedule_name_for_job(job_id),
+        schedule_name=context["title"] if context else "(未知 schedule)",
         stage=stage,
         reason=reason,
+        goal=context["goal"] if context else None,
+        # Shown in the issue only when the schedule's name could not be found.
+        schedule_id=None if context else job_id,
+    )
+
+
+def _report_launch_failure(schedule_name: str, reason: str, goal: str | None = None) -> None:
+    """Alerts on a schedule that could not launch its task."""
+    if not schedule_alert_service.is_enabled():
+        return
+    schedule_alert_service.submit_schedule_failure(
+        schedule_name=schedule_name,
+        stage=schedule_alert_service.STAGE_LAUNCH,
+        reason=reason,
+        goal=goal,
     )
 
 
@@ -140,11 +180,7 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
         now_iso = datetime.now().isoformat()
         schedule_status_repository.set(schedule_id, now_iso, "error: preset deleted")
         schedule_status_repository.add_run(schedule_id, now_iso, None, "error: preset deleted")
-        schedule_alert_service.submit_schedule_failure(
-            schedule_name="(preset deleted)",
-            stage=schedule_alert_service.STAGE_LAUNCH,
-            reason="preset deleted",
-        )
+        _report_launch_failure("(preset deleted)", "preset deleted")
         try:
             task_scheduler_service.scheduler.remove_job(schedule_id)
         except JobLookupError:
@@ -171,12 +207,7 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
         schedule_status_repository.set(schedule_id, now_iso, error_status)
         schedule_status_repository.add_run(schedule_id, now_iso, None, error_status)
         # The status row caps the reason at 200 chars; the alert carries all of it.
-        schedule_alert_service.submit_schedule_failure(
-            schedule_name=preset["title"],
-            stage=schedule_alert_service.STAGE_LAUNCH,
-            reason=str(reason),
-            goal=preset["goal"],
-        )
+        _report_launch_failure(preset["title"], str(reason), preset["goal"])
         # The once-job cleanup below must NOT run: the error row is the only
         # trace of this failed launch and must survive.
         return
@@ -288,6 +319,9 @@ class TaskSchedulerService:
         # otherwise leave no trace in the schedule's run status.
         self.scheduler.add_listener(_handle_scheduler_event, EVENT_JOB_MISSED | EVENT_JOB_ERROR)
         self.scheduler.start()
+        # Jobs persisted by an earlier run were never seen by create_schedule().
+        for job in self.scheduler.get_jobs():
+            _remember_schedule(job.args[0], job.id)
 
     def shutdown(self) -> None:
         if self.scheduler is not None:
@@ -339,6 +373,7 @@ class TaskSchedulerService:
             misfire_grace_time=300,
             coalesce=True,
         )
+        _remember_schedule(preset_id, schedule_id)
         return self._serialize_job(job)
 
     def list_schedules(self) -> list[dict[str, Any]]:
@@ -366,6 +401,7 @@ class TaskSchedulerService:
         # modify_job() alone would leave next_run_time stale for the old
         # trigger; reschedule_job() recomputes it against the new one.
         self.scheduler.reschedule_job(schedule_id, trigger=trigger)
+        _remember_schedule(preset_id, schedule_id)
         return self._serialize_job(self.scheduler.get_job(schedule_id))
 
     def list_runs(self, schedule_id: str) -> list[dict[str, Any]]:
@@ -384,6 +420,7 @@ class TaskSchedulerService:
             return False
         self.scheduler.remove_job(schedule_id)
         schedule_status_repository.delete(schedule_id)
+        _schedule_contexts.pop(schedule_id, None)
         return True
 
     def pause_schedule(self, schedule_id: str) -> dict[str, Any] | None:

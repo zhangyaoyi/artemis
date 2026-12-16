@@ -52,7 +52,10 @@ _LABEL_COLOR = "d73a4a"
 _API_BASE = "https://api.github.com"
 _REQUEST_TIMEOUT_SECONDS = 10.0
 _MAX_TEXT_CHARS = 4000
-_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# Validated one segment at a time: a whole-path pattern would accept `owner/..`,
+# which the HTTP client would then normalise into a different URL.
+_REPO_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
+_BACKTICK_RUN = re.compile(r"`+")
 
 
 def _configured_repo() -> str | None:
@@ -61,7 +64,12 @@ def _configured_repo() -> str | None:
     repo = os.getenv("ARTEMIS_GITHUB_ISSUE_REPO", "").strip()
     if not token or not repo:
         return None
-    if not _REPO_PATTERN.match(repo):
+    owner, _, name = repo.partition("/")
+    segments_valid = all(
+        _REPO_SEGMENT_PATTERN.match(segment) and segment not in (".", "..")
+        for segment in (owner, name)
+    )
+    if not segments_valid:
         logger.warning(
             "Schedule alerts are disabled: ARTEMIS_GITHUB_ISSUE_REPO=%r is not `owner/repo`.",
             repo,
@@ -87,13 +95,21 @@ def _headers() -> dict[str, str]:
     }
 
 
+def _redact(text: object) -> str:
+    """Drops the token from any text bound for the logs."""
+    token = os.getenv("ARTEMIS_GITHUB_TOKEN", "").strip()
+    rendered = str(text)
+    return rendered.replace(token, "***") if token else rendered
+
+
 def _github_message(response: httpx.Response) -> str:
-    """The `message` field of a GitHub error response, never the request that caused it."""
+    """The `message` field of a GitHub error response, with the token removed if echoed."""
     try:
-        message = response.json().get("message")
+        data = response.json()
     except ValueError:
-        message = None
-    return str(message)[:200] if message else "(no message)"
+        data = None
+    message = data.get("message") if isinstance(data, dict) else None
+    return _redact(message)[:200] if message else "(no message)"
 
 
 def _ensure_label(client: httpx.Client, repo: str, headers: dict[str, str]) -> str | None:
@@ -122,6 +138,12 @@ def _ensure_label(client: httpx.Client, repo: str, headers: dict[str, str]) -> s
         return None
 
 
+def _code_block(text: str) -> str:
+    """Fenced Markdown that no line of `text` can close early."""
+    fence = "`" * max(4, max((len(run) for run in _BACKTICK_RUN.findall(text)), default=0) + 1)
+    return f"{fence}\n{text}\n{fence}\n"
+
+
 def _build_issue_title(schedule_name: str, now: datetime) -> str:
     return f"Schedule failed: {schedule_name} — {now:%Y-%m-%d %H:%M:%S}"
 
@@ -133,18 +155,26 @@ def _build_issue_body(
     goal: str | None,
     session_id: str | None,
     now: datetime,
+    schedule_id: str | None = None,
 ) -> str:
-    # Four-backtick fences: failure messages often quote three-backtick blocks.
-    return (
-        f"- Schedule：{schedule_name}\n"
-        f"- 失败时间：{now:%Y-%m-%d %H:%M:%S}\n"
-        f"- 失败阶段：{_STAGE_LABELS.get(stage, stage)}\n"
-        f"- 任务编号：{session_id or '无'}\n"
-        "\n**任务目标**\n\n"
-        f"````\n{(goal or '（未知）')[:_MAX_TEXT_CHARS]}\n````\n"
-        "\n**失败原因**\n\n"
-        f"````\n{reason[:_MAX_TEXT_CHARS]}\n````\n"
-    )
+    lines = [f"- Schedule：{schedule_name}"]
+    if schedule_id:
+        # Only shown when the schedule's name could not be found.
+        lines.append(f"- Schedule 编号：{schedule_id}")
+    lines += [
+        f"- 失败时间：{now:%Y-%m-%d %H:%M:%S}",
+        f"- 失败阶段：{_STAGE_LABELS.get(stage, stage)}",
+        f"- 任务编号：{session_id or '无'}",
+        "",
+        "**任务目标**",
+        "",
+        _code_block((goal or "（未知）")[:_MAX_TEXT_CHARS]),
+        "",
+        "**失败原因**",
+        "",
+        _code_block(reason[:_MAX_TEXT_CHARS]),
+    ]
+    return "\n".join(lines)
 
 
 def report_schedule_failure(
@@ -154,6 +184,7 @@ def report_schedule_failure(
     reason: str,
     goal: str | None = None,
     session_id: str | None = None,
+    schedule_id: str | None = None,
 ) -> bool:
     """Opens one issue for a failed schedule. Returns True only if it was created.
 
@@ -170,7 +201,9 @@ def report_schedule_failure(
             label = _ensure_label(client, repo, headers)
             payload: dict[str, Any] = {
                 "title": _build_issue_title(schedule_name, now),
-                "body": _build_issue_body(schedule_name, stage, reason, goal, session_id, now),
+                "body": _build_issue_body(
+                    schedule_name, stage, reason, goal, session_id, now, schedule_id
+                ),
             }
             if label:
                 payload["labels"] = [label]
@@ -187,7 +220,8 @@ def report_schedule_failure(
         )
         return False
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("Schedule alert: could not create the issue in %s: %s", repo, exc)
+        # Transport errors can quote the rejected request, headers included.
+        logger.warning("Schedule alert: could not create the issue in %s: %s", repo, _redact(exc))
         return False
 
 
@@ -198,13 +232,17 @@ def submit_schedule_failure(
     reason: str,
     goal: str | None = None,
     session_id: str | None = None,
-) -> threading.Thread:
+    schedule_id: str | None = None,
+) -> threading.Thread | None:
     """Reports a failure on a daemon thread and returns immediately.
 
     Callers run on the scheduler's or the queue's event loop; they must not
     wait for GitHub. The thread is a daemon so a slow request cannot hold up
-    interpreter shutdown.
+    interpreter shutdown. Returns None when alerts are disabled or the thread
+    could not be started; it never raises.
     """
+    if not is_enabled():
+        return None
     thread = threading.Thread(
         target=report_schedule_failure,
         kwargs={
@@ -213,9 +251,14 @@ def submit_schedule_failure(
             "reason": reason,
             "goal": goal,
             "session_id": session_id,
+            "schedule_id": schedule_id,
         },
         daemon=True,
         name="schedule-alert",
     )
-    thread.start()
+    try:
+        thread.start()
+    except (OSError, RuntimeError) as exc:
+        logger.warning("Schedule alert: could not start the alert thread: %s", exc)
+        return None
     return thread

@@ -1260,12 +1260,20 @@ async def test_enqueue_tasks_propagates_schedule_preset_title():
 @pytest.fixture
 def alert_calls(monkeypatch):
     calls = []
+    monkeypatch.setattr(queue_module.schedule_alert_service, "is_enabled", lambda: True)
     monkeypatch.setattr(
         queue_module.schedule_alert_service,
         "submit_schedule_failure",
         lambda **kw: calls.append(kw),
     )
     return calls
+
+
+@pytest.fixture(autouse=True)
+def _no_live_alerts(monkeypatch):
+    """Never let a test post to a developer's real GitHub, even if .env configures it."""
+    monkeypatch.delenv("ARTEMIS_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("ARTEMIS_GITHUB_ISSUE_REPO", raising=False)
 
 
 def test_report_schedule_execution_failure_reads_trace_error(monkeypatch, alert_calls):
@@ -1421,3 +1429,49 @@ async def test_spawn_failure_reports_schedule_issue(monkeypatch, alert_calls):
     assert call["schedule_name"] == "Daily check"
     assert call["stage"] == STAGE_EXECUTION
     assert call["goal"] == "Scheduled failing goal"
+
+
+def test_report_schedule_execution_failure_skips_trace_read_when_disabled(monkeypatch):
+    def unexpected(_trace_id):
+        raise AssertionError("trace must not be read while alerts are disabled")
+
+    monkeypatch.setattr(queue_module.trace_store, "read_status", unexpected)
+
+    TaskQueueService._report_schedule_execution_failure(
+        {"schedule_id": "sched_1"}, "sess-1", "goal", "failed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_debounce_ignores_pending_item_from_another_schedule():
+    """A scheduled run must get its own item, or its failure could never be attributed."""
+    state.queue_items = []
+    state.active_session_id = None
+
+    with (
+        patch("apps.admin_console.services.task_queue_service.session_repo"),
+        patch(
+            "apps.admin_console.services.task_queue_service.DeviceExecutionLock.reserve",
+            return_value="ticket-456",
+        ),
+        patch(
+            "artemis.runtime.device_pool.device_pool.try_list_devices_async",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch.object(TaskQueueService, "ensure_worker_running"),
+    ):
+        res1 = await task_queue_service.enqueue_tasks(
+            ["Rapid duplicate goal"], device_serial="dev-1"
+        )
+        assert res1["enqueued_count"] == 1
+
+        res2 = await task_queue_service.enqueue_tasks(
+            ["Rapid duplicate goal"],
+            device_serial="dev-1",
+            schedule_id="sched_1",
+            schedule_preset_title="Daily check",
+        )
+
+    assert len(state.queue_items) == 2
+    assert res2["enqueued_count"] == 1
+    assert res2["tasks"][0]["schedule_id"] == "sched_1"

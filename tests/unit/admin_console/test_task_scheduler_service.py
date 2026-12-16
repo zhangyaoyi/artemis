@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -522,12 +523,20 @@ def test_handle_scheduler_event_ignores_missing_code(env):
 @pytest.fixture
 def alert_calls(monkeypatch):
     calls = []
+    monkeypatch.setattr(scheduler_module.schedule_alert_service, "is_enabled", lambda: True)
     monkeypatch.setattr(
         scheduler_module.schedule_alert_service,
         "submit_schedule_failure",
         lambda **kwargs: calls.append(kwargs),
     )
     return calls
+
+
+@pytest.fixture(autouse=True)
+def _no_live_alerts(monkeypatch):
+    """Never let a test post to a developer's real GitHub, even if .env configures it."""
+    monkeypatch.delenv("ARTEMIS_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("ARTEMIS_GITHUB_ISSUE_REPO", raising=False)
 
 
 @pytest.mark.asyncio
@@ -542,6 +551,7 @@ async def test_run_scheduled_task_reports_deleted_preset_failure(env, alert_call
             schedule_name="(preset deleted)",
             stage=STAGE_LAUNCH,
             reason="preset deleted",
+            goal=None,
         )
     ]
 
@@ -585,6 +595,8 @@ def test_handle_scheduler_event_reports_missed(env, alert_calls):
             schedule_name="Test Preset",
             stage=STAGE_MISSED,
             reason="错过了触发时间（服务器可能当时未运行）",
+            goal="Do the thing",
+            schedule_id=None,
         )
     ]
 
@@ -610,6 +622,7 @@ def test_handle_scheduler_event_reports_unknown_job_name(env, alert_calls):
     )
 
     assert alert_calls[0]["schedule_name"] == "(未知 schedule)"
+    assert alert_calls[0]["schedule_id"] == "no-such-job"
 
 
 def test_handle_scheduler_event_does_not_alert_without_exception(env, alert_calls):
@@ -618,3 +631,119 @@ def test_handle_scheduler_event_does_not_alert_without_exception(env, alert_call
     )
 
     assert alert_calls == []
+
+
+def test_handle_scheduler_event_reports_goal(env, alert_calls):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_MISSED, job_id=created["id"])
+    )
+
+    assert alert_calls[0]["goal"] == "Do the thing"
+
+
+def test_handle_scheduler_event_keeps_context_after_job_removal(env, alert_calls, monkeypatch):
+    """A `once` job is removed before its failure event is delivered; the alert must still name it."""
+    monkeypatch.setattr(scheduler_module, "_schedule_contexts", {})
+    created = env.service.create_schedule("preset-1", "once", run_at=_tomorrow())
+    env.service.scheduler.remove_job(created["id"])
+
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_ERROR, job_id=created["id"], exception=ValueError("boom"))
+    )
+
+    assert alert_calls[0]["schedule_name"] == "Test Preset"
+    assert alert_calls[0]["goal"] == "Do the thing"
+    assert alert_calls[0]["schedule_id"] is None  # the name is known, so no id is needed
+
+
+def test_start_remembers_persisted_jobs(env, monkeypatch):
+    """Jobs already in the job store when the scheduler starts are known to the alert too."""
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+    monkeypatch.setattr(scheduler_module, "_schedule_contexts", {})
+    svc = TaskSchedulerService(db_path=env.service.db_path)
+    monkeypatch.setattr(scheduler_module, "task_scheduler_service", svc)
+    svc.start()
+    try:
+        assert scheduler_module._schedule_contexts[created["id"]]["title"] == "Test Preset"
+    finally:
+        svc.shutdown()
+
+
+def test_scheduler_event_alert_does_nothing_when_disabled(env, monkeypatch):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("no schedule lookup or dispatch expected while alerts are disabled")
+
+    monkeypatch.setattr(scheduler_module.schedule_alert_service, "is_enabled", lambda: False)
+    monkeypatch.setattr(
+        scheduler_module.schedule_alert_service, "submit_schedule_failure", unexpected
+    )
+    monkeypatch.setattr(env.service, "scheduler", None)
+
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_ERROR, job_id="sched_1", exception=ValueError("boom"))
+    )
+
+
+def test_scheduler_event_alert_survives_lookup_error(env, alert_calls, monkeypatch):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+    monkeypatch.setattr(scheduler_module, "_schedule_contexts", {})
+    monkeypatch.setattr(
+        scheduler_module.task_preset_repository,
+        "get",
+        lambda *_a, **_k: (_ for _ in ()).throw(sqlite3.OperationalError("db locked")),
+    )
+
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_MISSED, job_id=created["id"])
+    )
+
+    assert alert_calls[0]["schedule_name"] == "(未知 schedule)"
+    assert alert_calls[0]["schedule_id"] == created["id"]
+
+
+@pytest.mark.asyncio
+async def test_job_error_event_reports_once_schedule_name_and_goal(tmp_path, monkeypatch):
+    """A failing `once` job fires, is auto-removed, and its alert still names it."""
+    preset_repo = TaskPresetRepository(tmp_path / "presets.db")
+    preset_repo.create(_preset_row("preset-1", title="Test Preset"))
+    status_repo = ScheduleStatusRepository(tmp_path / "status.db")
+
+    class _RaisingQueue:
+        async def enqueue_tasks(self, goals, profile="flash", **kwargs):
+            raise ValueError("device pool offline")
+
+    calls = []
+    monkeypatch.setattr(scheduler_module, "task_preset_repository", preset_repo)
+    monkeypatch.setattr(scheduler_module, "schedule_status_repository", status_repo)
+    monkeypatch.setattr(scheduler_module, "task_queue_service", _RaisingQueue())
+    monkeypatch.setattr(scheduler_module.schedule_alert_service, "is_enabled", lambda: True)
+    monkeypatch.setattr(
+        scheduler_module.schedule_alert_service,
+        "submit_schedule_failure",
+        lambda **kwargs: calls.append(kwargs),
+    )
+
+    svc = TaskSchedulerService(db_path=tmp_path / "jobs.db")
+    monkeypatch.setattr(scheduler_module, "task_scheduler_service", svc)
+    svc.start()
+    try:
+        run_at = (datetime.now() + timedelta(seconds=1)).isoformat()
+        created = svc.create_schedule("preset-1", "once", run_at=run_at)
+
+        for _ in range(40):
+            await asyncio.sleep(0.1)
+            if calls:
+                break
+
+        assert calls, "the failed once-job should have raised an alert"
+        assert calls[0]["schedule_name"] == "Test Preset"
+        assert calls[0]["goal"] == "Do the thing"
+        assert calls[0]["stage"] == STAGE_LAUNCH
+    finally:
+        svc.shutdown()
+
+
+def _tomorrow():
+    return (datetime.now() + timedelta(days=1)).isoformat()
