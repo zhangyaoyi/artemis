@@ -1048,6 +1048,7 @@ class TaskQueueService:
         verification_level: str | None = None,
         explorer_mode: str | None = None,
         schedule_id: str | None = None,
+        schedule_preset_title: str | None = None,
     ) -> dict[str, Any]:
         """Reserve a device slot and build one pending queue item for a goal."""
         sess_id = single_session_id if single_session_id else str(uuid.uuid4())
@@ -1075,6 +1076,10 @@ class TaskQueueService:
             "adb_endpoint": endpoint.to_dict(),
             "ingress": ingress,
             "schedule_id": schedule_id,
+            # Snapshot of the schedule's name at enqueue time: a `once` job's
+            # status row is deleted right after it fires, and the preset itself
+            # may be gone by the time the task fails.
+            "schedule_preset_title": schedule_preset_title,
             "conversation_id": conversation_id,
             "status": "pending",
             "queue_ticket": queue_ticket,
@@ -1098,6 +1103,7 @@ class TaskQueueService:
         verification_level: str | None = None,
         explorer_mode: str | None = None,
         schedule_id: str | None = None,
+        schedule_preset_title: str | None = None,
     ) -> dict[str, Any]:
         """Enqueues one or more goals and wakes up the background worker.
 
@@ -1105,7 +1111,9 @@ class TaskQueueService:
         forwarded to the worker as ``--verification-level`` / ``--explorer-pro-mode``;
         they are normalised here so the queue item and the CLI see one spelling.
         ``schedule_id`` marks a Task Scheduler job as the origin so the worker's
-        terminal status can be written back to that schedule's run-status row.
+        terminal status can be written back to that schedule's run-status row;
+        ``schedule_preset_title`` is the schedule's name as recorded at enqueue
+        time, used by the failure alert.
         """
         verification_level = (
             str(verification_level).strip().lower() or None if verification_level else None
@@ -1154,6 +1162,7 @@ class TaskQueueService:
                 verification_level=verification_level,
                 explorer_mode=explorer_mode,
                 schedule_id=schedule_id,
+                schedule_preset_title=schedule_preset_title,
             )
             state.queue_items.append(task_item)
             enqueued_tasks.append(task_item)

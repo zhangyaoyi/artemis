@@ -1237,3 +1237,20 @@ async def test_worker_failure_writeback_to_schedule():
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+
+
+@pytest.mark.asyncio
+async def test_enqueue_tasks_propagates_schedule_preset_title():
+    """The schedule's name travels with the item so a later failure can still name it."""
+    with (
+        patch.object(TaskQueueService, "ensure_worker_running"),
+        patch(
+            "apps.admin_console.services.task_queue_service.DeviceExecutionLock.reserve",
+            return_value="mock-ticket-sched",
+        ),
+    ):
+        res = await task_queue_service.enqueue_tasks(
+            ["Scheduled goal"], schedule_id="sched_abc123", schedule_preset_title="Daily check"
+        )
+    assert res["status"] in ("started", "queued")
+    assert res["tasks"][0]["schedule_preset_title"] == "Daily check"

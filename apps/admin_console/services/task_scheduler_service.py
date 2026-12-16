@@ -46,6 +46,7 @@ try:
     from admin_console.database.repositories.task_preset_repository import (
         task_preset_repository,
     )
+    from admin_console.services import schedule_alert_service
     from admin_console.services.task_queue_service import task_queue_service
 except ImportError:
     from apps.admin_console.database.repositories.schedule_status_repository import (
@@ -55,6 +56,7 @@ except ImportError:
     from apps.admin_console.database.repositories.task_preset_repository import (
         task_preset_repository,
     )
+    from apps.admin_console.services import schedule_alert_service
     from apps.admin_console.services.task_queue_service import task_queue_service
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,25 @@ def _format_schedule_error(exc: Any) -> str:
     return "error: " + " ".join(str(exc).split())[:200]
 
 
+def _schedule_name_for_job(job_id: str) -> str:
+    """The preset title behind a job, or a placeholder once the job is gone."""
+    try:
+        job = task_scheduler_service.scheduler.get_job(job_id)
+        preset = task_preset_repository.get(job.args[0]) if job is not None else None
+    except (AttributeError, JobLookupError, KeyError, TypeError):
+        preset = None
+    return preset["title"] if preset else "(未知 schedule)"
+
+
+def _report_scheduler_event_failure(job_id: str, stage: str, reason: str) -> None:
+    """Alerts on a scheduler-event failure. Runs on the event loop, so it must not block."""
+    schedule_alert_service.submit_schedule_failure(
+        schedule_name=_schedule_name_for_job(job_id),
+        stage=stage,
+        reason=reason,
+    )
+
+
 def _handle_scheduler_event(event: Any) -> None:
     """Scheduler event listener: records missed fires and job errors as status.
 
@@ -82,12 +103,19 @@ def _handle_scheduler_event(event: Any) -> None:
     code = getattr(event, "code", None)
     if code == EVENT_JOB_MISSED:
         schedule_status_repository.set(job_id, datetime.now().isoformat(), "missed")
+        _report_scheduler_event_failure(
+            job_id, schedule_alert_service.STAGE_MISSED, "错过了触发时间（服务器可能当时未运行）"
+        )
     elif code == EVENT_JOB_ERROR:
         exception = getattr(event, "exception", None)
         if exception is None:
             return
         schedule_status_repository.set(
             job_id, datetime.now().isoformat(), _format_schedule_error(exception)
+        )
+        # The status row caps the message at 200 chars; the alert carries all of it.
+        _report_scheduler_event_failure(
+            job_id, schedule_alert_service.STAGE_LAUNCH, " ".join(str(exception).split())
         )
 
 
@@ -112,6 +140,11 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
         now_iso = datetime.now().isoformat()
         schedule_status_repository.set(schedule_id, now_iso, "error: preset deleted")
         schedule_status_repository.add_run(schedule_id, now_iso, None, "error: preset deleted")
+        schedule_alert_service.submit_schedule_failure(
+            schedule_name="(preset deleted)",
+            stage=schedule_alert_service.STAGE_LAUNCH,
+            reason="preset deleted",
+        )
         try:
             task_scheduler_service.scheduler.remove_job(schedule_id)
         except JobLookupError:
@@ -119,7 +152,10 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
         return
 
     response = await task_queue_service.enqueue_tasks(
-        [preset["goal"]], profile=preset["profile"], schedule_id=schedule_id
+        [preset["goal"]],
+        profile=preset["profile"],
+        schedule_id=schedule_id,
+        schedule_preset_title=preset["title"],
     )
     # A duplicate-submission short-circuit also reports status "queued"
     # (with enqueued_count 0); only a genuinely different status -- e.g.
@@ -134,6 +170,13 @@ async def run_scheduled_task(preset_id: str, schedule_id: str) -> None:
         error_status = _format_schedule_error(reason)
         schedule_status_repository.set(schedule_id, now_iso, error_status)
         schedule_status_repository.add_run(schedule_id, now_iso, None, error_status)
+        # The status row caps the reason at 200 chars; the alert carries all of it.
+        schedule_alert_service.submit_schedule_failure(
+            schedule_name=preset["title"],
+            stage=schedule_alert_service.STAGE_LAUNCH,
+            reason=str(reason),
+            goal=preset["goal"],
+        )
         # The once-job cleanup below must NOT run: the error row is the only
         # trace of this failed launch and must survive.
         return

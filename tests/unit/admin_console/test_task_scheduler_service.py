@@ -14,6 +14,7 @@ from apps.admin_console.database.repositories.task_preset_repository import (
 )
 from apps.admin_console.services import task_scheduler_service as scheduler_module
 from apps.admin_console.services.task_scheduler_service import TaskSchedulerService
+from apps.admin_console.services.schedule_alert_service import STAGE_LAUNCH, STAGE_MISSED
 
 
 def _preset_row(preset_id="preset-1", **overrides):
@@ -239,7 +240,12 @@ async def test_run_scheduled_task_enqueues_and_records_status(env):
     await scheduler_module.run_scheduled_task("preset-1", created["id"])
 
     assert env.queue.calls == [
-        {"goals": ["Do the thing"], "profile": "flash", "schedule_id": created["id"]}
+        {
+            "goals": ["Do the thing"],
+            "profile": "flash",
+            "schedule_id": created["id"],
+            "schedule_preset_title": "Test Preset",
+        }
     ]
     status = env.status_repo.get(created["id"])
     assert status["last_status"] == "queued"
@@ -287,7 +293,12 @@ async def test_job_fires_via_real_scheduler_loop(tmp_path, monkeypatch):
                 break
 
         assert fake_queue.calls == [
-            {"goals": ["Do the thing"], "profile": "flash", "schedule_id": created["id"]}
+            {
+                "goals": ["Do the thing"],
+                "profile": "flash",
+                "schedule_id": created["id"],
+                "schedule_preset_title": "Test Preset",
+            }
         ]
         assert svc.get_schedule(created["id"]) is None, "fired once-job should be auto-removed"
         assert status_repo.get(created["id"]) is None, (
@@ -313,7 +324,12 @@ async def test_run_scheduled_task_cleans_up_status_for_a_removed_once_job(env):
     await scheduler_module.run_scheduled_task("preset-1", created["id"])
 
     assert env.queue.calls == [
-        {"goals": ["Do the thing"], "profile": "flash", "schedule_id": created["id"]}
+        {
+            "goals": ["Do the thing"],
+            "profile": "flash",
+            "schedule_id": created["id"],
+            "schedule_preset_title": "Test Preset",
+        }
     ]
     assert env.status_repo.get(created["id"]) is None
 
@@ -501,3 +517,104 @@ def test_handle_scheduler_event_ignores_missing_code(env):
     scheduler_module._handle_scheduler_event(SimpleNamespace(job_id="sched_malformed_2"))
 
     assert env.status_repo.get("sched_malformed_2") is None
+
+
+@pytest.fixture
+def alert_calls(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        scheduler_module.schedule_alert_service,
+        "submit_schedule_failure",
+        lambda **kwargs: calls.append(kwargs),
+    )
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_run_scheduled_task_reports_deleted_preset_failure(env, alert_calls):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+    env.preset_repo.delete("preset-1")
+
+    await scheduler_module.run_scheduled_task("preset-1", created["id"])
+
+    assert alert_calls == [
+        dict(
+            schedule_name="(preset deleted)",
+            stage=STAGE_LAUNCH,
+            reason="preset deleted",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_scheduled_task_reports_rejected_enqueue_with_full_reason(env, alert_calls):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+    long_reason = "device not attached " * 20  # well past the 200-char status cap
+    env.queue.next_response = {"status": "rejected", "error": long_reason}
+
+    await scheduler_module.run_scheduled_task("preset-1", created["id"])
+
+    assert alert_calls == [
+        dict(
+            schedule_name="Test Preset",
+            stage=STAGE_LAUNCH,
+            reason=long_reason,
+            goal="Do the thing",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_scheduled_task_does_not_alert_when_queued(env, alert_calls):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+
+    await scheduler_module.run_scheduled_task("preset-1", created["id"])
+
+    assert alert_calls == []
+
+
+def test_handle_scheduler_event_reports_missed(env, alert_calls):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_MISSED, job_id=created["id"])
+    )
+
+    assert alert_calls == [
+        dict(
+            schedule_name="Test Preset",
+            stage=STAGE_MISSED,
+            reason="错过了触发时间（服务器可能当时未运行）",
+        )
+    ]
+
+
+def test_handle_scheduler_event_reports_error_with_untruncated_reason(env, alert_calls):
+    created = env.service.create_schedule("preset-1", "cron", cron_expression="0 9 * * *")
+    message = "line1\nline2 " + "x" * 300
+
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_ERROR, job_id=created["id"], exception=RuntimeError(message))
+    )
+
+    call = alert_calls[0]
+    assert call["schedule_name"] == "Test Preset"
+    assert call["stage"] == STAGE_LAUNCH
+    assert "\n" not in call["reason"]
+    assert len(call["reason"]) == 312
+
+
+def test_handle_scheduler_event_reports_unknown_job_name(env, alert_calls):
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_MISSED, job_id="no-such-job")
+    )
+
+    assert alert_calls[0]["schedule_name"] == "(未知 schedule)"
+
+
+def test_handle_scheduler_event_does_not_alert_without_exception(env, alert_calls):
+    scheduler_module._handle_scheduler_event(
+        SimpleNamespace(code=EVENT_JOB_ERROR, job_id="sched_x", exception=None)
+    )
+
+    assert alert_calls == []
