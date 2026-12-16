@@ -25,6 +25,7 @@ import pytest
 from apps.admin_console.core.state import state
 from apps.admin_console.routers.tasks import get_status
 from apps.admin_console.services import task_queue_service as queue_module
+from apps.admin_console.services.schedule_alert_service import STAGE_EXECUTION
 from apps.admin_console.services.task_queue_service import TaskQueueService, task_queue_service
 from artemis.runtime.device_lock import DeviceLockOwner
 from artemis.runtime.adb_endpoint import AdbEndpoint
@@ -1254,3 +1255,169 @@ async def test_enqueue_tasks_propagates_schedule_preset_title():
         )
     assert res["status"] in ("started", "queued")
     assert res["tasks"][0]["schedule_preset_title"] == "Daily check"
+
+
+@pytest.fixture
+def alert_calls(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        queue_module.schedule_alert_service,
+        "submit_schedule_failure",
+        lambda **kw: calls.append(kw),
+    )
+    return calls
+
+
+def test_report_schedule_execution_failure_reads_trace_error(monkeypatch, alert_calls):
+    """The issue carries the error the task itself recorded."""
+    monkeypatch.setattr(
+        queue_module.trace_store, "read_status", lambda _id: {"status": "failed", "error": "boom"}
+    )
+
+    TaskQueueService._report_schedule_execution_failure(
+        {"schedule_id": "sched_1", "schedule_preset_title": "Daily check"},
+        "sess-1",
+        "打开设置",
+        "failed",
+    )
+
+    assert alert_calls == [
+        dict(
+            schedule_name="Daily check",
+            stage=STAGE_EXECUTION,
+            reason="boom",
+            goal="打开设置",
+            session_id="sess-1",
+        )
+    ]
+
+
+def test_report_schedule_execution_failure_uses_fallback_reason(monkeypatch, alert_calls):
+    monkeypatch.setattr(
+        queue_module.trace_store, "read_status", lambda _id: {"status": "failed", "error": ""}
+    )
+
+    TaskQueueService._report_schedule_execution_failure(
+        {"schedule_id": "sched_1", "schedule_preset_title": "Daily check"},
+        "sess-1",
+        "打开设置",
+        "failed",
+    )
+
+    assert alert_calls[0]["reason"] == "任务执行失败"
+
+
+@pytest.mark.parametrize(
+    "item, status",
+    [
+        ({"schedule_id": "sched_1"}, "completed"),
+        ({"schedule_id": "sched_1"}, "cancelled"),
+        ({"session_id": "s1"}, "failed"),
+    ],
+)
+def test_report_schedule_execution_failure_skips_other_outcomes(item, status, alert_calls):
+    """Success, a manual stop and unscheduled tasks never open an issue."""
+    TaskQueueService._report_schedule_execution_failure(item, "sess-1", "打开设置", status)
+
+    assert alert_calls == []
+
+
+def test_report_schedule_execution_failure_does_not_depend_on_status_row(monkeypatch, alert_calls):
+    """A `once` schedule's status row is deleted right after it fires; the failure is still reported."""
+    fake_repo = MagicMock()
+    fake_repo.get.return_value = None
+    monkeypatch.setattr(queue_module, "schedule_status_repository", fake_repo)
+    monkeypatch.setattr(queue_module.trace_store, "read_status", lambda _id: None)
+
+    TaskQueueService._report_schedule_execution_failure(
+        {"schedule_id": "sched_gone", "schedule_preset_title": "Daily check"},
+        "sess-1",
+        "打开设置",
+        "failed",
+    )
+
+    fake_repo.get.assert_not_called()
+    assert alert_calls == [
+        dict(
+            schedule_name="Daily check",
+            stage=STAGE_EXECUTION,
+            reason="任务执行失败",
+            goal="打开设置",
+            session_id="sess-1",
+        )
+    ]
+
+
+async def _run_scheduled_task_to_completion(monkeypatch, alert_calls, spawn_exec):
+    """Enqueues one scheduled task and runs it through the real queue worker."""
+    mock_repo = MagicMock()
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=spawn_exec),
+        patch("apps.admin_console.services.task_queue_service.session_repo", mock_repo),
+        patch("apps.admin_console.services.task_queue_service.media_service"),
+        patch.object(queue_module, "schedule_status_repository", MagicMock()),
+        patch(
+            "apps.admin_console.services.task_queue_service.DeviceExecutionLock.reserve",
+            return_value="mock-ticket-sched-life",
+        ),
+        patch(
+            "artemis.runtime.device_pool.device_pool.select_device_async",
+            return_value="emulator-5554",
+        ),
+    ):
+        mock_repo.get_running_session_id.return_value = None
+        mock_repo.get_video_recording_for_session.return_value = {"status": "ready"}
+        await task_queue_service.enqueue_tasks(
+            ["Scheduled failing goal"],
+            schedule_id="sched_lifecycle",
+            schedule_preset_title="Daily check",
+        )
+
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            if alert_calls:
+                break
+
+    task = state.worker_task
+    if task and not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_worker_failure_reports_schedule_issue(monkeypatch, alert_calls):
+    """End to end: a scheduled task whose worker exits non-zero opens an issue."""
+
+    async def fake_subprocess_exec(*args, **kwargs):
+        proc = MagicMock()
+        proc.pid = 99999
+        proc.wait = AsyncMock(return_value=1)
+        proc.returncode = 1
+        return proc
+
+    await _run_scheduled_task_to_completion(monkeypatch, alert_calls, fake_subprocess_exec)
+
+    call = alert_calls[0]
+    assert call["schedule_name"] == "Daily check"
+    assert call["stage"] == STAGE_EXECUTION
+    assert call["reason"] == "任务执行失败"
+    assert call["goal"] == "Scheduled failing goal"
+    assert call["session_id"]
+
+
+@pytest.mark.asyncio
+async def test_spawn_failure_reports_schedule_issue(monkeypatch, alert_calls):
+    """A scheduled task whose worker cannot even start is a failed schedule too."""
+
+    async def failing_spawn_exec(*args, **kwargs):
+        raise OSError("worker could not start")
+
+    await _run_scheduled_task_to_completion(monkeypatch, alert_calls, failing_spawn_exec)
+
+    call = alert_calls[0]
+    assert call["schedule_name"] == "Daily check"
+    assert call["stage"] == STAGE_EXECUTION
+    assert call["goal"] == "Scheduled failing goal"

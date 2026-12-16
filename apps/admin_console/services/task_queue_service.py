@@ -31,7 +31,7 @@ try:
         schedule_status_repository,
     )
     from admin_console.database.repositories.session_repository import session_repo
-    from admin_console.services import worker_process_io
+    from admin_console.services import schedule_alert_service, worker_process_io
     from admin_console.services.media_service import media_service
 except ImportError:
     from apps.admin_console.core.state import state
@@ -39,7 +39,7 @@ except ImportError:
         schedule_status_repository,
     )
     from apps.admin_console.database.repositories.session_repository import session_repo
-    from apps.admin_console.services import worker_process_io
+    from apps.admin_console.services import schedule_alert_service, worker_process_io
     from apps.admin_console.services.media_service import media_service
 
 from artemis.config import (
@@ -871,6 +871,29 @@ class TaskQueueService:
             )
 
     @classmethod
+    def _report_schedule_execution_failure(
+        cls, task_item: dict[str, Any], sess_id: Any, goal: str, new_status: str
+    ) -> None:
+        """Opens a GitHub issue for a scheduled task that ended as `failed`.
+
+        Only `failed` counts: a task the user stopped is `cancelled`, and a
+        completed one is not a failure. The schedule's name comes from the
+        queue item, not from the schedule's status row -- a `once` schedule's
+        row is deleted as soon as its task is enqueued.
+        """
+        if not task_item.get("schedule_id") or new_status != "failed":
+            return
+        status = trace_store.read_status(str(sess_id)) if sess_id else None
+        error = status.get("error") if isinstance(status, dict) else None
+        schedule_alert_service.submit_schedule_failure(
+            schedule_name=task_item.get("schedule_preset_title") or "(preset deleted)",
+            stage=schedule_alert_service.STAGE_EXECUTION,
+            reason=error.strip() if isinstance(error, str) and error.strip() else "任务执行失败",
+            goal=goal,
+            session_id=str(sess_id) if sess_id else None,
+        )
+
+    @classmethod
     async def _execute_task_item(cls, task_item: dict[str, Any]) -> None:
         """Run one queued task to completion in its own worker subprocess."""
         sess_id = task_item.get("session_id")
@@ -917,6 +940,7 @@ class TaskQueueService:
                     sess_id, returncode, manual_stop
                 )
                 cls._update_linked_schedule_status(task_item, new_status)
+                cls._report_schedule_execution_failure(task_item, sess_id, goal, new_status)
                 await cls._recover_or_fail_recording(sess_id)
                 cls._announce_session_end(task_item, sess_id, goal, new_status, manual_stop)
 
@@ -934,6 +958,9 @@ class TaskQueueService:
                         sess_id, returncode=1, manual_stop=False
                     )
                     cls._update_linked_schedule_status(task_item, new_status)
+                    cls._report_schedule_execution_failure(
+                        task_item, sess_id, goal or "", new_status
+                    )
                     cls._announce_session_end(task_item, sess_id, goal or "", new_status, False)
                 except (OSError, RuntimeError, ValueError):
                     logger.exception(
