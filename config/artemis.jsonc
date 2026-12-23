@@ -8,11 +8,11 @@
   // ------------------------------------------------------------------------------
   "default": {
     "provider": "openai",
-    "model": "qwen3.8",
+    "model": "muse-glimmer-1.5-q4-256k",
     "api_base": "http://localhost:8000/v1",
     "fallback": {
       "provider": "openai",
-      "model": "qwen3.8",
+      "model": "muse-glimmer-1.5-q4-256k",
       "api_base": "http://localhost:8000/v1"
     }
   },
@@ -43,8 +43,8 @@
     },
     "local-llama": {
       "provider": "custom",
-      "model": "qwen3.8",
-      "fallback": { "provider": "custom", "model": "qwen3.8" }
+      "model": "muse-glimmer-1.5-q4-256k",
+      "fallback": { "provider": "custom", "model": "muse-glimmer-1.5-q4-256k" }
     }
   },
 
@@ -75,10 +75,10 @@
     // on the model's visual grounding performance.
     "object_detector": {
       "provider": "custom",
-      "model": "qwen3.8",
+      "model": "muse-glimmer-1.5-q4-256k",
       "fallback": {
         "provider": "custom",
-        "model": "qwen3.8"
+        "model": "muse-glimmer-1.5-q4-256k"
       }
     },
 
@@ -96,10 +96,10 @@
     // 🔽 Hopper: Fast lightweight package name locator
     "hopper": {
       "provider": "custom",
-      "model": "qwen3.8",
+      "model": "muse-glimmer-1.5-q4-256k",
       "fallback": {
         "provider": "custom",
-        "model": "qwen3.8"
+        "model": "muse-glimmer-1.5-q4-256k"
       }
     },
 
@@ -126,13 +126,13 @@
     },
     "validator_pixel_safety_net": {
       "provider": "custom",
-      "model": "qwen3.8",
-      "fallback": { "provider": "custom", "model": "qwen3.8" }
+      "model": "muse-glimmer-1.5-q4-256k",
+      "fallback": { "provider": "custom", "model": "muse-glimmer-1.5-q4-256k" }
     },
     "planner_validation": {
       "provider": "custom",
-      "model": "qwen3.8",
-      "fallback": { "provider": "custom", "model": "qwen3.8" }
+      "model": "muse-glimmer-1.5-q4-256k",
+      "fallback": { "provider": "custom", "model": "muse-glimmer-1.5-q4-256k" }
     }
     // 🎯 Planner Validation: Advisory review of milestone changes.
     // Uses the explicit local override above instead of the factory cloud default.
@@ -155,7 +155,7 @@
       // replacing images only after strictly objective, high-density summaries are ready.
       "step_summarizer": {
         "enabled": true, // Whether background step summarization is active
-        "model": "qwen3.8", // Local llama-swap model for background inference
+        "model": "muse-glimmer-1.5-q4-256k", // Local llama-swap model for background inference
         "prune_history_xml": true // Prune outdated heavy XML trees from historical steps
       }
     },
@@ -256,7 +256,7 @@
         // call each); milestone closes are exempt, the hard line waives it.
         "min_steps": 3,
         "target_source_tokens": 2000,
-        "model": "qwen3.8",
+        "model": "muse-glimmer-1.5-q4-256k",
         "max_chunks": 8
         // "max_eras": 8 // independent era cap; omitted = follows max_chunks
       },
